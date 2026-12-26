@@ -1,19 +1,21 @@
-import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, onAuthStateChanged, signOut }
+import { createUserWithEmailAndPassword, signInWithEmailAndPassword, sendPasswordResetEmail, onAuthStateChanged, signOut }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, collection, query, where, onSnapshot, updateDoc, runTransaction, serverTimestamp }
+import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, writeBatch, collection, query, where, onSnapshot, updateDoc, runTransaction, serverTimestamp }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
-import { firebaseConfig, ADMIN_EMAILS, SUPPORT } from './config.js';
-
-const configured = !firebaseConfig.apiKey.startsWith("YOUR");
-let auth, db;
-if (configured) {
-  const app = initializeApp(firebaseConfig);
-  auth = getAuth(app);
-  db = getFirestore(app);
+import { SUPPORT, PAYMENT_RULES, DEFAULT_APP_CONFIG } from './config.js';
+import { auth, db, configured, isAdminEmail } from './src/services/firebase.js';
+import { S, PREF, ACTIVE, STATUS_AR, applyTheme, APP_VERSION } from './src/core/state.js';
+/* ---------- الشحن: كود الكابتن + دوام الشحن ---------- */
+/* الكود بيطلع من معرّف الحساب نفسه (فريد عملياً، وما بيحتاج كتابة مسبقة بالقاعدة) */
+const captainCodeFor = uid => 'CAP-' + String(uid || '').replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase().padStart(6, 'X');
+function inTopupShift(now = new Date()) {
+  let h;
+  try { h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: PAYMENT_RULES.timeZone, hour: '2-digit', hourCycle: 'h23' }).format(now)); }
+  catch (e) { h = (now.getUTCHours() + 3) % 24; }     // دمشق UTC+3 ثابتة
+  return h >= PAYMENT_RULES.shiftStartHour && h < PAYMENT_RULES.shiftEndHour;
 }
-const isAdminEmail = e => ADMIN_EMAILS.some(a => a.toLowerCase() === (e || '').toLowerCase());
+const shiftText = ok => ok ? 'دوام الشحن شغّال الآن (8 ص – 12 ليلاً بتوقيت دمشق)' : 'خارج دوام الشحن. الطلبات من 8 صباحاً لـ 12 ليلاً بتوقيت دمشق.';
 const waLink = text => `https://wa.me/${SUPPORT.whatsapp}?text=${encodeURIComponent(text || '')}`;
 
 /* ---------- التسعير ---------- */
@@ -50,42 +52,14 @@ const GLYPH = {
 const vIcon = t => `<svg class="vi" viewBox="0 0 32 32" aria-hidden="true">${GLYPH[t] || GLYPH.car}</svg>`;
 const driverSvg = t => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="44" height="44"><style>.w{fill:#F2B705;stroke:#14313A;stroke-width:1.8}.w2{fill:none;stroke:#14313A;stroke-width:2}.ln{fill:none;stroke:#14313A;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}</style><circle cx="16" cy="16" r="15" fill="#F2B705" stroke="#fff" stroke-width="2"/><g fill="#14313A" transform="translate(3.2,3.4) scale(.8)">${GLYPH[t] || GLYPH.car}</g></svg>`;
 
-/* ---------- الحالة ---------- */
-const ACTIVE = ['searching', 'accepted', 'ontrip'];
-const STATUS_AR = { searching: 'بالانتظار', accepted: 'الكابتن بالطريق', ontrip: 'بالرحلة', done: 'مكتملة', cancelled: 'ملغاة' };
-/* ---------- تفضيلات المستخدم (محفوظة على جهازه) ---------- */
-const APP_VERSION = '1.6.0';
-const PREF = {
-  get(k, d) { try { const v = localStorage.getItem('ay_' + k); return v === null ? d : v; } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem('ay_' + k, v); } catch (e) {} }
-};
-function applyTheme(t) {
-  const r = document.documentElement;
-  if (t === 'light' || t === 'dark') { r.dataset.theme = t; r.style.colorScheme = t; }
-  else { delete r.dataset.theme; r.style.colorScheme = ''; }
-}
-applyTheme(PREF.get('theme', 'auto'));
-
-const S = {
-  booting: true, currency: PREF.get('cur', 'new') === 'old' ? 'old' : 'new', user: null, profile: null, signingUp: false,
-  authMode: 'login', authRole: 'customer', authVehicle: 'car', authStep: 0, authForm: {}, vehicle: 'car', err: '', showPw: false,
-  pickup: null, dest: null, pickupName: '', destName: '', km: null, route: null, routeSteps: [], centerName: '', paymentMethod: 'cash',
-  nav: { enabled: false, route: [], steps: [], stepIndex: 0, lastRouteAt: 0, lastOrigin: null, lastTargetStatus: null, currentLoc: null, summary: '', instruction: 'اضغط بدء الملاحة لتفعيل التوجيه الصوتي.' },
-  q: '', results: [], shownFare: undefined,
-  orders: [], myOrder: null, open: [], skipped: new Set(), dismissed: null,
-  available: false, busy: false, confirmCancel: false, audio: null,
-  config: { commissionPct: 5, offerText: '', topupNumber: '', requirePhoneVerify: false, tgBot: '' }, verifyEdit: false, verifyWaiting: false, verifyErr: '', vph: '', payments: [], topups: [], payLoaded: false, ordLoaded: false, promo: null, offerHidden: false,
-  driverPage: 'home', walletRange: 'today',
-  reportOpen: false, favEdit: false,
-  adm: { users: [], orders: [], payments: [], promos: [], topups: [], reports: [] }, adminTab: 'home', payFor: null, promoType: 'percent', form: {}
-};
+/* الحالة والتفضيلات مشتركة من src/core/state.js */
 let unsubs = [], openUnsub = null, prevOpen = new Set(), lastStatus = {}, paintKey = '';
-let M = null, watchId = null, lastSent = 0;
+let M = null, watchId = null, lastSent = 0, lastSentLoc = null, lastSentOrderId = null;
 let tripMeters = 0, tripLast = null, tripOrderId = null, tripWeak = false, lastTripKm = null;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = n => (S.currency === 'new' ? n : n * 100).toLocaleString('en-US') + ' ل.س';
+const money = n => { const v = Number(n) || 0; return (S.currency === 'new' ? v : v * 100).toLocaleString('en-US') + ' ل.س'; };
 const ms = o => o.createdAt?.toMillis?.() ?? Date.now();
 const latest = list => [...list].sort((a, b) => ms(b) - ms(a))[0] || null;
 const wide = () => innerWidth >= 820;
@@ -108,18 +82,27 @@ const newToken = () => { const b = new Uint8Array(16); crypto.getRandomValues(b)
 const num = v => Number(String(v ?? '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[,٬،\s]/g, '')) || 0;
 /* الأجرة المعتمدة: النهائية (بعد عدّاد الـ GPS) إذا موجودة، وإلا التقديرية */
 const fareOf = x => Number(x && x.finalFareNew != null ? x.finalFareNew : x && x.fareNew) || 0;
-const commOf = x => Math.round(fareOf(x) * (x.commissionPct ?? S.config.commissionPct ?? 5) / 100);
-/* أجرة المسافة الزايدة: ما بنحاسب إلا على اللي بيتجاوز المتوقع + هامش بسيط (اختلاف المسار) */
-const TRIP_TOLERANCE = o => Math.max(0.3, 0.1 * (o.km || 0));
+const commOf = x => x && x.finalFareNew != null
+  ? Math.max(0, Math.round(Math.max(Number(x.finalFareNew), (Number(x.fareNew) || 0) * 0.5) * Number(x.commissionPct ?? S.config.commissionPct ?? DEFAULT_APP_CONFIG.commissionPct) / 100))
+  : 0; // لا تُحتسب العمولة قبل وجود أجرة نهائية مؤكدة
+/* الأجرة النهائية = المسافة الفعلية بالعدّاد × سعر الكيلومتر (مع الحد الأدنى للأجرة).
+   إذا كان على الطلب خصم، بنحافظ على نفس نسبة الخصم. مثال: رحلة متوقعة 3 كم وعدّاد 2 كم = أجرة 2 كم، وعدّاد 4 كم = أجرة 4 كم. */
 function finalFareFor(o, actualKm) {
-  const extraKm = actualKm - (o.km || 0) - TRIP_TOLERANCE(o);
-  const extra = extraKm > 0 ? Math.round(perKmOf(o.vehicleType || 'car') * extraKm / 5) * 5 : 0;
-  return o.fareNew + extra;
+  const base = fareNew(actualKm, o.vehicleType || 'car');
+  const total = (o.fareNew || 0) + (o.discountNew || 0);
+  const share = total > 0 ? Math.min(1, (o.fareNew || 0) / total) : 1;
+  return Math.max(0, Math.round(base * share / 5) * 5);
 }
 
 /* الرصيد المسبق = كل الشحنات - عمولات الرحلات المكتملة */
 const balanceNew = () => sum(S.payments, p => p.amountNew) - sum(S.orders.filter(x => x.status === 'done'), commOf);
 const hasCredit = () => S.payLoaded && S.ordLoaded && balanceNew() > 0;
+const hasCreditForOrder = order => {
+  if (!hasCredit() || !order) return false;
+  const pct = Number(order.commissionPct ?? S.config.commissionPct ?? DEFAULT_APP_CONFIG.commissionPct);
+  const expectedCommission = Math.max(0, Math.round(fareOf(order) * pct / 100));
+  return expectedCommission > 0 ? balanceNew() >= expectedCommission : balanceNew() > 0;
+};
 const canWork = () => openAllowed() && hasCredit();
 
 function haversine(a, b) {
@@ -405,7 +388,7 @@ function paint(forceFit) {
   if (!M) return;
   const o = visibleOrder();
   const p = o ? o.pickup : S.pickup, d = o ? o.dest : S.dest;
-  const storedRoute = o ? (o.route ? o.route.map(x => [x.lat, x.lng]) : null) : S.route;
+  const storedRoute = o ? (Array.isArray(o.route) && o.route.length > 1 && o.route.every(x => Number.isFinite(x?.lat) && Number.isFinite(x?.lng)) ? o.route.map(x => [x.lat, x.lng]) : null) : S.route;
   const driverMode = S.profile?.role === 'driver' && o && o.driverId === S.user?.uid && ['accepted','ontrip'].includes(o.status);
   const route = driverMode && S.nav.enabled && S.nav.route.length ? S.nav.route : storedRoute;
   M.clear();
@@ -435,12 +418,23 @@ async function updateCenterName() {
 }
 
 const geoCache = new Map();
+let nominatimQueue = Promise.resolve(), nominatimLastAt = 0;
+function nominatimFetch(url) {
+  const task = nominatimQueue.then(async () => {
+    const wait = Math.max(0, 1100 - (Date.now() - nominatimLastAt));
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+    nominatimLastAt = Date.now();
+    return fetch(url);
+  });
+  nominatimQueue = task.catch(() => {});
+  return task;
+}
 async function placeName(p) {
   const k = p.lat.toFixed(4) + ',' + p.lng.toFixed(4);
   if (geoCache.has(k)) return geoCache.get(k);
   let name = 'نقطة على الخريطة';
   try {
-    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&accept-language=ar&lat=${p.lat}&lon=${p.lng}`);
+    const r = await nominatimFetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=17&accept-language=ar&lat=${p.lat}&lon=${p.lng}`);
     const data = await r.json();
     const a = data.address || {};
     if (a.country_code !== 'sy' || !inSyriaBounds(p)) return 'موقع خارج نطاق الخدمة في سوريا';
@@ -450,22 +444,29 @@ async function placeName(p) {
   return name;
 }
 
-let searchTimer, searchSeq = 0;
+let searchSeq = 0, lastPlaceSearchAt = 0;
 function onSearchInput(v) {
-  S.q = v; clearTimeout(searchTimer); const mySeq = ++searchSeq;
-  if (v.trim().length < 3) { if (S.results.length) { S.results = []; render(); } return; }
-  searchTimer = setTimeout(async () => {
-    try {
-      const c = M ? M.center() : START;
-      const r = await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=7&addressdetails=1&accept-language=ar&countrycodes=sy&viewbox=35.4,37.6,42.6,32.0&bounded=1&q=${encodeURIComponent(v)}`);
-      if (!r.ok) throw new Error('search-http');
-      const j = await r.json();
-      if (mySeq !== searchSeq) return;
-      S.results = j.filter(x => x.address?.country_code === 'sy' && inSyriaBounds({lat:+x.lat,lng:+x.lon})).map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
-      if (!S.results.length) toast('ما لقينا هالمكان. جرّب اسم تاني.', true);
-    } catch (e) { toast('البحث ما اشتغل. تأكد من الإنترنت.', true); }
-    render();
-  }, 650);
+  // لا نرسل طلبات أثناء الكتابة؛ البحث ينفذ فقط عند ضغط زر البحث أو Enter.
+  S.q = v;
+  if (!v.trim() && S.results.length) { S.results = []; render(); }
+}
+async function searchPlaces(value) {
+  const v = String(value || '').trim();
+  S.q = v;
+  if (v.length < 3) { toast('اكتب اسم مكان من 3 أحرف على الأقل.', true); return; }
+  const now = Date.now();
+  if (now - lastPlaceSearchAt < 1100) { toast('انتظر لحظة قبل البحث مرة ثانية.'); return; }
+  lastPlaceSearchAt = now;
+  const mySeq = ++searchSeq;
+  try {
+    const r = await nominatimFetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=7&addressdetails=1&accept-language=ar&countrycodes=sy&viewbox=35.4,37.6,42.6,32.0&bounded=1&q=${encodeURIComponent(v)}`);
+    if (!r.ok) throw new Error('search-http');
+    const j = await r.json();
+    if (mySeq !== searchSeq) return;
+    S.results = j.filter(x => x.address?.country_code === 'sy' && inSyriaBounds({lat:+x.lat,lng:+x.lon})).map(x => ({ name: x.display_name.split(/[,،]\s*/).slice(0, 3).join('، '), lat: +x.lat, lng: +x.lon }));
+    if (!S.results.length) toast('ما لقينا هالمكان. جرّب اسم تاني.', true);
+  } catch (e) { toast('البحث ما اشتغل. تأكد من الإنترنت.', true); }
+  render();
 }
 
 async function computeRoute() {
@@ -479,6 +480,7 @@ async function computeRoute() {
     const j = await r.json();
     const best = j.routes?.[0];
     if (j.code !== 'Ok' || !best || !Array.isArray(best.geometry?.coordinates) || best.geometry.coordinates.length < 2) throw new Error('no-route');
+    if (S.pickup !== a || S.dest !== b) return;
     const coords = best.geometry.coordinates.map(c => [c[1], c[0]]);
     if (!coords.every(([lat,lng]) => inSyriaBounds({lat,lng}))) throw new Error('route-outside');
     S.km = best.distance / 1000;
@@ -594,7 +596,8 @@ const odoDriverBox = o => `<div class="status ok odo"><div class="odo-r"><span>�
   <div class="odo-r"><span>الأجرة لحد الآن</span><b id="odoFare">${money(finalFareFor(o, tripOrderId === o.id ? tripMeters / 1000 : 0))}</b></div>
   <small id="odoWarn" hidden>إشارة الـ GPS ضعيفة. العدّاد متوقف مؤقتاً.</small></div>`;
 const odoCustomerBox = o => (o.status === 'ontrip' && o.tripKm != null)
-  ? `<div class="status odo"><div class="odo-r"><span>المسافة المقطوعة</span><b>${Number(o.tripKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div></div>` : '';
+  ? `<div class="status odo"><div class="odo-r"><span>المسافة المقطوعة</span><b>${Number(o.tripKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
+    <div class="odo-r"><span>الأجرة لحد الآن (حسب العدّاد)</span><b>${money(finalFareFor(o, Number(o.tripKm)))}</b></div></div>` : '';
 const doneSummary = o => (o.finalFareNew != null && o.actualKm != null)
   ? `<div class="status odo"><div class="odo-r"><span>المسافة الفعلية</span><b>${Number(o.actualKm).toFixed(2)} كم</b></div><div class="odo-r"><span>المسافة المتوقعة</span><b>${Number(o.km || 0).toFixed(1)} كم</b></div>
      <div class="odo-r"><span>الأجرة التقديرية</span><b>${money(o.fareNew)}</b></div><div class="odo-r"><span>الأجرة النهائية</span><b>${money(o.finalFareNew)}</b></div></div>` : '';
@@ -608,10 +611,14 @@ function syncTracking() {
       watchId = navigator.geolocation.watchPosition(pos => {
         const now = Date.now();
         trackDistance(pos, now);
-        if (now - lastSent < 4000 || !S.myOrder) return;
+        if (!S.myOrder) return;
         const loc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         if (!inSyriaBounds(loc)) return;
-        lastSent = now;
+        if (lastSentOrderId !== S.myOrder.id) { lastSentOrderId = S.myOrder.id; lastSent = 0; lastSentLoc = null; }
+        const movedEnough = !lastSentLoc || haversine(lastSentLoc, loc) >= 0.015;
+        // أثناء الحركة: حد أقصى تحديث كل 10 ثوانٍ؛ عند الثبات نرسل نبضة كل 30 ثانية.
+        if (now - lastSent < 10000 || (!movedEnough && now - lastSent < 30000)) return;
+        lastSent = now; lastSentLoc = loc;
         S.nav.currentLoc = loc;
         const upd = { driverLoc: { lat: loc.lat, lng: loc.lng, t: now } };
         if (S.myOrder.status === 'ontrip' && tripOrderId === S.myOrder.id) { lastTripKm = Math.round(tripMeters / 10) / 100; upd.tripKm = lastTripKm; }
@@ -640,19 +647,20 @@ function stopListeners() {
   S.orders = []; S.myOrder = null; S.open = []; S.payments = []; S.topups = []; S.payLoaded = S.ordLoaded = false; lastTop = {}; paintKey = ''; prevOpen = new Set(); lastStatus = {};
   S.adm = { users: [], orders: [], payments: [], promos: [], topups: [], reports: [] };
   if (watchId != null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  lastSent = 0; lastSentLoc = null; lastSentOrderId = null;
   S.nav.enabled = false; S.nav.route = []; S.nav.steps = []; S.nav.currentLoc = null; S.nav.summary = ''; S.nav.lastTargetStatus = null; if ('speechSynthesis' in window) speechSynthesis.cancel();
 }
 
 let lastTop = {};
 const statusMsg = { accepted: 'الكابتن قبل طلبك وهو جاييك', ontrip: 'بدأت الرحلة. الله يسلمك!', done: 'وصلت بالسلامة' };
-const openAllowed = () => S.profile?.role === 'driver' && S.profile.approved === true && !S.profile.disabled;
+const openAllowed = () => S.profile?.role === 'driver' && S.profile.approved === true && S.profile.verified === true && !S.profile.disabled;
 
 function enforceCredit() {
   if (S.profile?.role !== 'driver') return;
   if (S.payLoaded && S.ordLoaded && S.available && !hasCredit()) {
     S.available = false;
     toast('خلص رصيدك. اشحن رصيدك لتكمل استقبال الطلبات.', true);
-    notify('رصيدك خلص', 'اشحن رصيدك عبر سيرياتيل كاش لتستقبل طلبات.', 'credit');
+    notify('رصيدك خلص', 'اطلب شحن رصيدك عبر واتساب بعد التنسيق مع الإدارة.', 'credit');
   }
   syncOpenListener();
 }
@@ -674,7 +682,7 @@ function syncOpenListener() {
 function startListeners() {
   stopListeners();
   unsubs.push(onSnapshot(doc(db, 'config', 'app'), snap => {
-    S.config = { commissionPct: 5, offerText: '', topupNumber: '', requirePhoneVerify: false, tgBot: '', ...(snap.data() || {}) };
+    S.config = { ...DEFAULT_APP_CONFIG, ...(snap.data() || {}) };
     render();
   }, () => {}));
   const role = S.profile.role;
@@ -689,6 +697,7 @@ function startListeners() {
     }
     S.orders.forEach(x => lastStatus[x.id] = x.status);
     if (role === 'driver') { S.ordLoaded = true; enforceCredit(); }
+    if (role === 'driver' && o && ['accepted', 'ontrip'].includes(o.status)) loadPhone(o);
     syncTracking(); syncMap(); render();
   }, onErr));
   if (role === 'driver') {
@@ -741,6 +750,10 @@ const authMsg = c => ({
 function finishLogin(user, data) {
   S.user = user; S.profile = { ...data };
   if (isAdminEmail(user.email)) S.profile.role = 'admin';
+  if (S.profile.role === 'driver' && !S.profile.captainCode) {
+    const code = captainCodeFor(user.uid);
+    updateDoc(doc(db, 'users', user.uid), { captainCode: code }).then(() => { if (S.profile) { S.profile.captainCode = code; render(); } }).catch(() => {});
+  }
   startListeners();
 }
 
@@ -803,6 +816,7 @@ async function submitAuth() {
       }
       S.signingUp = true; S.busy = true; render();
       const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      if (isDriver) profile.captainCode = captainCodeFor(cred.user.uid);
       await setDoc(doc(db, 'users', cred.user.uid), profile);
       S.signingUp = false;
       S.authForm = {}; S.authStep = 0; S.authMode = 'login';
@@ -845,6 +859,14 @@ async function act(fn) {
 }
 
 const orderRef = id => doc(db, 'orders', id);
+const phones = new Map();
+function loadPhone(o) {
+  if (!o || o.customerPhone || phones.has(o.id)) return;
+  phones.set(o.id, '');
+  getDoc(doc(db, 'orders', o.id, 'private', 'contact'))
+    .then(s => { phones.set(o.id, s.data()?.phone || ''); render(); })
+    .catch(() => phones.delete(o.id));
+}
 
 const actions = {
   install: async () => {
@@ -904,40 +926,53 @@ const actions = {
     const [pn, dn] = [S.pickupName || await placeName(S.pickup), S.destName || await placeName(S.dest)];
     const route = simplify(S.route || [], 60).map(([lat, lng]) => ({ lat: +lat.toFixed(5), lng: +lng.toFixed(5) }));
     const base = fareNew(S.km, S.vehicle), disc = discountOf(base);
-    await addDoc(collection(db, 'orders'), {
-      customerId: S.user.uid, customerName: S.profile.name, customerPhone: S.profile.phone,
+    const ref = doc(collection(db, 'orders')), batch = writeBatch(db);
+    batch.set(ref, {
+      customerId: S.user.uid, customerName: S.profile.name,
       pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, route,
       km: S.km, vehicleType: S.vehicle, paymentMethod: S.paymentMethod || 'cash', paymentStatus: 'unpaid', fareNew: base - disc, discountNew: disc, promoCode: S.promo ? S.promo.code : null,
       ...((S.form.onote || '').trim() ? { note: S.form.onote.trim().slice(0, 140) } : {}),
       status: 'searching', createdAt: serverTimestamp()
     });
+    batch.set(doc(db, 'orders', ref.id, 'private', 'contact'), { phone: S.profile.phone });
+    batch.set(doc(db, 'customerLocks', S.user.uid), { orderId: ref.id });
+    if (S.promo) batch.set(doc(db, 'promoUses', S.user.uid + '_' + S.promo.code), { orderId: ref.id, code: S.promo.code });
+    await batch.commit();
     S.promo = null; S.form.onote = '';
   }),
   cancel: () => { S.confirmCancel = true; render(); },
   cancelno: () => { S.confirmCancel = false; render(); },
   cancelyes: () => { S.confirmCancel = false; act(() => updateDoc(orderRef(S.myOrder.id), { status: 'cancelled' })); },
   accept: () => act(async () => {
-    if (!hasCredit()) throw new Error('msg:رصيدك ما بيكفي. اشحن رصيدك أولاً.');
-    const id = visibleOrder().id;
+    const selectedOrder = visibleOrder();
+    if (!hasCreditForOrder(selectedOrder)) throw new Error('msg:رصيدك ما بيكفي لتغطية عمولة هالرحلة. اشحن رصيدك أولاً.');
+    const id = selectedOrder.id;
     await runTransaction(db, async tx => {
       const snap = await tx.get(orderRef(id));
       if (!snap.exists() || snap.data().status !== 'searching') throw new Error('taken');
+      tx.set(doc(db, 'driverLocks', S.user.uid), { orderId: id });
       tx.update(orderRef(id), {
         status: 'accepted', driverId: S.user.uid,
-        driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? 5,
+        driverFirstName: firstName(S.profile.name), commissionPct: S.config.commissionPct ?? DEFAULT_APP_CONFIG.commissionPct,
         driverVehicle: S.profile.vehicle || 'car', driverCar: S.profile.carModel || '', driverPlate: S.profile.plate || '',
-        driverPhone: S.profile.phone || '', driverVerified: S.profile.verified === true
+        driverPhone: S.profile.phone || '', driverVerified: S.profile.verified === true,
+        ...(S.profile.captainCode ? { driverCode: S.profile.captainCode } : {})
       });
     });
   }),
   topup: () => act(async () => {
+    if (!inTopupShift()) throw new Error('msg:طلبات الشحن من 8 صباحاً لـ 12 ليلاً بتوقيت دمشق.');
+    const R = PAYMENT_RULES;
     const amt = Math.round(num(S.form.tpamt) / (S.currency === 'old' ? 100 : 1));
-    const ref = (S.form.tpref || '').trim();
-    if (!(amt > 0)) throw new Error('msg:اكتب مبلغ صحيح.');
-    if (ref.length < 4) throw new Error('msg:اكتب رقم عملية التحويل.');
-    await addDoc(collection(db, 'topups'), { driverId: S.user.uid, driverName: S.profile.name, amountNew: amt, ref, status: 'pending', createdAt: serverTimestamp() });
+    if (!Number.isFinite(amt) || amt < R.minTopupNew) throw new Error(`msg:أقل مبلغ للشحن ${R.minTopupNew} ليرة جديدة (${(R.minTopupNew * 100).toLocaleString('en-US')} قديمة).`);
+    const code = S.profile.captainCode || captainCodeFor(S.user.uid);
+    const data = { driverId: S.user.uid, driverCode: code, driverName: S.profile.name, driverPhone: S.profile.phone || '', amountNew: amt, method: 'whatsapp_cash', status: 'pending', createdAt: serverTimestamp() };
+    const r = await addDoc(collection(db, 'topups'), data);
+    S.topupWa = waLink(['مرحباً شركة على يمين، طلب شحن رصيد للكابتن:', `• كود الكابتن: ${code}`, `• الاسم: ${S.profile.name}`, `• الهاتف: ${S.profile.phone || '-'}`,
+      `• المبلغ: ${amt.toLocaleString('en-US')} ليرة جديدة (${(amt * 100).toLocaleString('en-US')} قديمة)`, '• الطريقة: تنسيق الشحن عبر واتساب', `• رقم الطلب: ${r.id}`].join('\n'));
     S.form.tpamt = S.form.tpref = ''; toast('انرسل طلب الشحن. الإدارة رح تتأكد منه.');
   }),
+  tpm: () => { S.tpMethod = 'whatsapp'; S.topupWa = ''; render(); },
   rpOpen: () => { S.reportOpen = true; render(); },
   rpClose: () => { S.reportOpen = false; render(); },
   rpEmergency: () => sendReport('emergency'),
@@ -958,15 +993,20 @@ const actions = {
   navRecenter: () => { if (S.nav.currentLoc && M) M.setCenter(S.nav.currentLoc.lat,S.nav.currentLoc.lng,17); else actions.locate(); },
   start: () => act(() => updateDoc(orderRef(S.myOrder.id), { status: 'ontrip' })),
   end: () => act(async () => {
-    const o = S.myOrder, upd = { status: 'done', doneAt: Date.now() };
-    if (tripOrderId === o.id && tripMeters >= 50) {
-      const km = Math.round(tripMeters / 10) / 100;
-      upd.actualKm = km; upd.finalFareNew = finalFareFor(o, km);
-    }
+    const o = S.myOrder;
+    const measured = tripOrderId === o.id && tripMeters >= 50;
+    const actualKm = measured ? Math.round(tripMeters / 10) / 100 : Number(o.km) || 0;
+    const finalFareNew = measured ? finalFareFor(o, actualKm) : Number(o.fareNew) || 0;
+    const fareLabel = money(finalFareNew);
+    const confirmation = measured
+      ? `تأكيد إنهاء الرحلة؟\nالمسافة المسجلة: ${actualKm.toFixed(2)} كم\nالأجرة النهائية: ${fareLabel}`
+      : `إشارة GPS لم تسجل مسافة موثوقة.\nسيتم اعتماد الأجرة التقديرية كأجرة نهائية: ${fareLabel}\nهل تؤكد ذلك؟`;
+    if (!confirm(confirmation)) return;
+    const upd = { status: 'done', doneAt: Date.now(), actualKm, finalFareNew, fareConfirmedAt: Date.now(), fareConfirmationSource: measured ? 'gps' : 'estimated_confirmed' };
     await updateDoc(orderRef(o.id), upd);
     PREF.set('trip_' + o.id, '0'); tripMeters = 0; tripLast = null; tripOrderId = null; lastTripKm = null;
     S.nav.enabled = false; if ('speechSynthesis' in window) speechSynthesis.cancel(); }),
-  rate: n => act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })),
+  rate: n => { if (!S.myOrder.rating) act(() => updateDoc(orderRef(S.myOrder.id), { rating: n })); },
   dismiss: () => { S.dismissed = S.myOrder.id; syncMap(); render(); },
   reset: () => { clearSelection(); render(); },
   hideOffer: () => { S.offerHidden = true; render(); },
@@ -979,7 +1019,7 @@ const actions = {
     }, () => toast('ما قدرنا نحدد موقعك. فعّل الموقع من إعدادات المتصفح.', true), { enableHighAccuracy: true, timeout: 10000 });
   },
   avail: () => {
-    if (!openAllowed()) { toast('حسابك لسا ما انعتمد من الإدارة.', true); return; }
+    if (!openAllowed()) { toast(S.profile?.approved !== true ? 'حسابك بانتظار الموافقة الأولية.' : 'لازم يكتمل التحقق من وثائقك قبل استقبال الرحلات.', true); return; }
     if (!S.available && !hasCredit()) { toast('رصيدك صفر. اشحن رصيدك أولاً لتستقبل الطلبات.', true); S.driverPage = 'wallet'; render(); return; }
     S.available = !S.available;
     if (S.available && !S.audio) { try { S.audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
@@ -999,6 +1039,7 @@ function fareBox(km, type, opt = {}) {
     <div><span>سعر الكيلومتر</span><span>${money(perKmOf(type || 'car'))}</span></div>
     ${disc ? `<div class="disc"><span>خصم ${esc(opt.code || '')}</span><span>- ${money(disc)}</span></div>` : ''}
     <div class="total"><span>الأجرة التقريبية</span><span data-fare="${total}">${money(total)}</span></div>
+    <div class="note"><span>الأجرة النهائية بتنحسب حسب المسافة الفعلية بعدّاد الرحلة.</span></div>
   </div>`;
 }
 const orderFare = o => fareBox(o.km, o.vehicleType, { discount: o.discountNew || 0, code: o.promoCode });
@@ -1028,7 +1069,7 @@ function driverCard(o, call = false) {
   const badge = o.driverVerified ? '<span class="vbadge ok">✓ كابتن موثق</span>' : '<span class="vbadge warn">⚠ حساب غير موثق</span>';
   return `<div class="person">
     <div class="avatar">${initial(o.driverFirstName)}</div>
-    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}</small>${badge}</div>
+    <div>${esc(o.driverFirstName)}<small>${motor ? VEHICLES.motor.label : esc(o.driverCar || VEHICLES.car.label)}${o.driverCode ? ` · <bdi dir="ltr">${esc(o.driverCode)}</bdi>` : ''}</small>${badge}</div>
     ${motor ? '' : `<div class="plate" aria-label="رقم اللوحة">${esc(o.driverPlate)}</div>`}
     ${call && o.driverPhone ? `<a class="call" href="tel:${esc(o.driverPhone)}" aria-label="اتصال بالكابتن">${svg('phone')}</a>` : ''}
   </div>`;
@@ -1105,7 +1146,7 @@ const radar = t => `<div class="radar" aria-hidden="true"><i></i><i></i><i></i><
 const stars = o => `<div class="stars" role="group" aria-label="قيّم الكابتن">${[1, 2, 3, 4, 5].map(n =>
   `<button data-rate="${n}" class="${(o.rating || 0) >= n ? 'on' : ''}" aria-label="${n} من 5">★</button>`).join('')}</div>`;
 
-const searchBox = () => `<div class="search">${svg('search')}<input id="q" value="${esc(S.q)}" placeholder="ابحث عن مكان أو شارع" autocomplete="off" enterkeyhint="search"></div>
+const searchBox = () => `<div class="row"><div class="search">${svg('search')}<input id="q" value="${esc(S.q)}" placeholder="اكتب اسم مكان أو شارع" autocomplete="off" enterkeyhint="search"></div><button type="button" class="btn sm ghost" id="searchGo">بحث</button></div>
   ${S.results.length ? `<div class="results">${S.results.map((r, i) => `<button data-res="${i}">${esc(r.name)}</button>`).join('')}</div>` : ''}`;
 
 /* ---------- الواجهة: الشاشات ---------- */
@@ -1232,13 +1273,6 @@ function authSheetHtml() {
     ${idx === 0 ? `<button type="button" class="btn link" id="swap">عندي حساب؟ سجّل دخولك</button>` : ''}${idx === 0 ? install + legal : ''}`;
 }
 
-function customerMapsBtn(o) {
-  const ok = q => q && typeof q.lat === 'number' && typeof q.lng === 'number';
-  if (!o || o.status === 'searching' || !ok(o.pickup) || !ok(o.dest)) return '';
-  const url = `https://www.google.com/maps/dir/?api=1&origin=${o.pickup.lat},${o.pickup.lng}&destination=${o.dest.lat},${o.dest.lng}&travelmode=driving`;
-  return `<a class="btn ghost" href="${url}" target="_blank" rel="noopener">افتح المسار بخرائط غوغل</a><p class="hint">المسار بغوغل للاطلاع فقط وممكن يختلف عن مسار التطبيق. الأجرة بتنحسب على مسافة مسار التطبيق، وإذا زادت المسافة الفعلية حسب عدّاد الـ GPS بتنضاف الزيادة.</p>`;
-}
-
 function customerView() {
   const o = visibleOrder();
   if (o && o.status === 'done')
@@ -1256,7 +1290,6 @@ function customerView() {
       ${o.driverFirstName ? driverCard(o, true) : ''}
       ${o.status === 'accepted' ? unverifiedWarn(o) : ''}
       ${odoCustomerBox(o)}${tripCard(o.pickupName, o.destName)}${orderFare(o)}${errBox()}
-      ${customerMapsBtn(o)}
       ${o.status !== 'searching' && o.driverFirstName ? shareBtn(o) : ''}
       ${reportBlock(o)}
       ${['searching', 'accepted'].includes(o.status) ? (S.confirmCancel
@@ -1306,23 +1339,28 @@ function balanceCard() {
   if (!(S.payLoaded && S.ordLoaded)) return '';
   const bal = balanceNew(), ok = bal > 0;
   return `<div class="wallet ${ok ? '' : 'low'}"><small>رصيدك المسبق</small><b>${money(bal)}</b>
-    <span>${ok ? `عمولة ${S.config.commissionPct ?? 5}% بتنخصم من رصيدك بعد كل رحلة.` : 'رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.'}</span></div>`;
+    <span>${ok ? `عمولة ${S.config.commissionPct ?? DEFAULT_APP_CONFIG.commissionPct}% بتنخصم من رصيدك بعد كل رحلة.` : 'رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.'}</span></div>`;
 }
 
 function topupCard() {
   const tn = { pending: 'قيد التأكيد', approved: 'تم الشحن', rejected: 'مرفوض' };
-  return `<div class="topup"><h3>شحن الرصيد عبر سيرياتيل كاش</h3>
-    <ol class="hint"><li>حوّل المبلغ على رقم سيرياتيل كاش: <b dir="ltr">${esc(S.config.topupNumber || 'الإدارة لسا ما حددت الرقم')}</b></li>
-      <li>اكتب المبلغ ورقم عملية التحويل هون.</li><li>الإدارة بتتأكد وبيتشحن رصيدك.</li></ol>
-    <label>المبلغ (${S.currency === 'new' ? 'ليرة جديدة' : 'ليرة قديمة'}) <input id="tpamt" data-f="tpamt" inputmode="numeric" value="${esc(S.form.tpamt || '')}"></label>
-    <label>رقم عملية التحويل <input id="tpref" data-f="tpref" inputmode="numeric" dir="ltr" value="${esc(S.form.tpref || '')}"></label>
-    <button class="btn" data-act="topup" ${S.busy ? 'disabled' : ''}>إرسال طلب الشحن</button>
+  const R = PAYMENT_RULES, ok = inTopupShift();
+  const code = S.profile.captainCode || captainCodeFor(S.user && S.user.uid);
+  const minShown = S.currency === 'old' ? R.minTopupNew * 100 : R.minTopupNew;
+  return `<div class="topup"><h3>شحن الرصيد</h3>
+    <div class="capcode"><small>رقم معرّف الكابتن</small><b dir="ltr" id="capCode">${esc(code)}</b></div>
+    <div class="status ${ok ? 'ok' : 'err'}" id="shiftBadge">${shiftText(ok)}</div>
+    <div class="status">الشحن حصراً عبر واتساب. تواصل مع الإدارة لتنسيق التسليم، ولن يُضاف الرصيد قبل التأكد الفعلي من استلام المبلغ.</div>
+    <p class="hint">بنفتحلك واتساب برسالة جاهزة فيها كودك والمبلغ ورقم طلبك.</p>
+    <label>المبلغ (${S.currency === 'new' ? 'ليرة جديدة' : 'ليرة قديمة'}) · الحد الأدنى ${minShown.toLocaleString('en-US')} <input id="tpamt" data-f="tpamt" inputmode="numeric" value="${esc(S.form.tpamt || '')}"></label>
+    <button class="btn" id="tpBtn" data-act="topup" ${S.busy || !ok ? 'disabled' : ''}>إرسال طلب الشحن</button>
+    ${S.topupWa ? `<a class="btn go" href="${esc(S.topupWa)}" target="_blank" rel="noopener">أرسل الطلب على واتساب</a>` : ''}
     ${S.topups.length ? `<h3>طلباتك</h3><div class="hist">${S.topups.slice(0, 6).map(t =>
       `<div><span>${fmtDate(t)}<br><small>${tn[t.status] || ''}</small></span><b>${money(t.amountNew)}</b></div>`).join('')}</div>` : ''}</div>`;
 }
 
 function walletView() {
-  const pct = S.config.commissionPct ?? 5;
+  const pct = S.config.commissionPct ?? DEFAULT_APP_CONFIG.commissionPct;
   const done = S.orders.filter(x => x.status === 'done');
   const sod = new Date(); sod.setHours(0, 0, 0, 0);
   const start = S.walletRange === 'today' ? sod.getTime() : S.walletRange === 'week' ? Date.now() - 7 * 864e5 : 0;
@@ -1347,10 +1385,7 @@ function walletView() {
 
 function navigationCard(o) {
   const target = o.status === 'accepted' ? 'نقطة انطلاق الراكب' : 'وجهة الراكب';
-  const tp = o.status === 'accepted' ? o.pickup : o.dest;
-  const gmaps = tp && typeof tp.lat === 'number' && typeof tp.lng === 'number'
-    ? `<a class="btn ghost" href="https://www.google.com/maps/dir/?api=1&destination=${tp.lat},${tp.lng}&travelmode=driving" target="_blank" rel="noopener">افتح بخرائط غوغل</a>` : '';
-  return `<div class="topup nav-card"><h3>الملاحة الصوتية — ${target}</h3><div class="status ${S.nav.enabled ? 'ok' : ''}">${esc(S.nav.instruction)}${S.nav.summary ? `<br><small>${esc(S.nav.summary)}</small>` : ''}</div><div class="row"><button class="btn" data-act="navToggle">${S.nav.enabled ? 'إيقاف الملاحة الصوتية' : 'ابدأ الملاحة الصوتية'}</button><button class="btn ghost" data-act="navRecenter">موقعي</button></div>${gmaps}<p class="hint">تحتاج الملاحة إلى إذن الموقع واتصال بالإنترنت. تعليمات الصوت تعتمد على توفر بيانات الطريق.</p></div>`;
+  return `<div class="topup nav-card"><h3>الملاحة الصوتية — ${target}</h3><div class="status ${S.nav.enabled ? 'ok' : ''}">${esc(S.nav.instruction)}${S.nav.summary ? `<br><small>${esc(S.nav.summary)}</small>` : ''}</div><div class="row"><button class="btn" data-act="navToggle">${S.nav.enabled ? 'إيقاف الملاحة الصوتية' : 'ابدأ الملاحة الصوتية'}</button><button class="btn ghost" data-act="navRecenter">موقعي</button></div><p class="hint">تحتاج الملاحة إلى إذن الموقع واتصال بالإنترنت. تعليمات الصوت تعتمد على توفر بيانات الطريق.</p></div>`;
 }
 
 function driverView() {
@@ -1370,7 +1405,7 @@ function driverView() {
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الراكب', o.customerPhone)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
+      ${person(o.customerName, 'الراكب', o.customerPhone || phones.get(o.id) || '')}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
       ${reportBlock(o)}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
@@ -1385,12 +1420,13 @@ function driverView() {
   if (S.driverPage === 'wallet') return walletView();
 
   const block = p.disabled ? `<div class="status err">حسابك موقوف حالياً. <a href="${waLink('مرحباً، حسابي موقوف وبدي أستفسر')}" target="_blank" rel="noopener">تواصل مع الدعم عبر واتساب</a>.</div>`
-    : p.approved !== true ? '<div class="status">حسابك قيد المراجعة. الإدارة بتراجع بياناتك وبيوصلك إشعار لما ينعتمد.</div>' : '';
+    : p.approved !== true ? '<div class="status">حسابك قيد المراجعة الإدارية.</div>'
+    : p.verified !== true ? '<div class="status">تمت مراجعة التسجيل الأولي. استقبال الرحلات متوقف لحين اكتمال التحقق من الوثائق والاعتماد النهائي.</div>' : '';
   const known = S.payLoaded && S.ordLoaded;
   const noCredit = openAllowed() && known && !hasCredit() && !S.available;
   const toggle = openAllowed() && known
     ? (noCredit
-      ? `<div class="status err">رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.</div><button class="btn" data-act="wallet">شحن الرصيد عبر سيرياتيل كاش</button>`
+      ? `<div class="status err">رصيدك صفر. اشحن رصيدك لتقدر تستقبل الطلبات.</div><button class="btn" data-act="wallet">شحن الرصيد عبر واتساب</button>`
       : `<button class="btn ${S.available ? 'ghost' : ''}" data-act="avail">${svg('power')}${S.available ? 'أنا متاح (اضغط للإيقاف)' : 'ابدأ استقبال الطلبات'}</button>`) : '';
   return `<h2>أهلين ${esc(firstName(p.name))}</h2>${statsBox}${openAllowed() ? balanceCard() : ''}${block}${toggle}${errBox()}
     ${canWork() ? (S.available ? '<div class="status">هدوء حالياً. أول ما يجي طلب منبلغك.</div>'
@@ -1413,7 +1449,8 @@ function admHome() {
   const orders = S.adm.orders, users = S.adm.users;
   const doneToday = orders.filter(x => x.status === 'done' && new Date(ms(x)).toDateString() === today);
   const drivers = users.filter(u => u.role === 'driver');
-  const pending = drivers.filter(u => !u.approved).length;
+  const pending = drivers.filter(u => !u.approved || !u.verified).length;
+  const missingFinalFare = orders.filter(o => o.status === 'done' && o.finalFareNew == null).length;
   const days = [...Array(7)].map((_, i) => {
     const d = new Date(); d.setDate(d.getDate() - (6 - i));
     const n = orders.filter(x => x.status === 'done' && new Date(ms(x)).toDateString() === d.toDateString()).length;
@@ -1421,7 +1458,8 @@ function admHome() {
   });
   const mx = Math.max(1, ...days.map(d => d.n));
   const rated = orders.filter(o => o.rating);
-  return `${pending ? `<div class="status" style="margin-top:4px">${pending} كابتن بانتظار الموافقة. <button class="btn link" data-a="tab" data-id="drivers">راجعهم</button></div>` : ''}
+  return `${pending ? `<div class="status" style="margin-top:4px">${pending} كابتن بانتظار الموافقة أو اكتمال التوثيق. <button class="btn link" data-a="tab" data-id="drivers">راجعهم</button></div>` : ''}
+    ${missingFinalFare ? `<div class="status err">تنبيه مالي: يوجد ${missingFinalFare} رحلة مكتملة قديمة بلا أجرة نهائية مؤكدة؛ راجعها قبل تسوية عمولتها.</div>` : ''}
     <div class="cards" style="margin-top:6px">
       ${kpi('طلبات اليوم', orders.filter(x => new Date(ms(x)).toDateString() === today).length, 0)}
       ${kpi('رحلات مكتملة اليوم', doneToday.length, 1)}
@@ -1440,9 +1478,9 @@ function admTopups() {
   const pend = S.adm.topups.filter(t => t.status === 'pending').sort((a, b) => ms(a) - ms(b));
   if (!pend.length) return '';
   return `<div class="panelc" style="border:1.5px solid var(--taxi)"><h3>طلبات شحن بانتظار التأكيد (${pend.length})</h3>${pend.map(t =>
-    `<div class="topreq"><div><b>${esc(t.driverName)}</b><small>${money(t.amountNew)} · عملية <span dir="ltr">${esc(t.ref)}</span><br>${fmtDate(t)}</small></div>
-      <div class="row" style="flex:none"><button class="btn sm go" data-a="tpok" data-id="${t.id}">تأكيد</button><button class="btn sm danger" data-a="tpno" data-id="${t.id}">رفض</button></div></div>`).join('')}
-    <p class="hint">تأكد من وصول المبلغ على رقم سيرياتيل كاش قبل التأكيد.</p></div>`;
+    `<div class="topreq"><div><b>${esc(t.driverName)}</b> <span class="tag">${esc(t.driverCode || '-')}</span><small>${money(t.amountNew)} · ${t.method === 'whatsapp_cash' ? 'طلب شحن عبر واتساب' : 'طلب قديم عبر سيرياتيل — راجع الإيصال يدوياً'}<br>${t.driverPhone ? `<a href="tel:${esc(t.driverPhone)}" dir="ltr">${esc(t.driverPhone)}</a> · ` : ''}${fmtDate(t)}</small></div>
+      <div class="row" style="flex:none"><button class="btn sm go" data-a="tpok" data-id="${esc(t.id)}">تأكيد</button><button class="btn sm danger" data-a="tpno" data-id="${esc(t.id)}">رفض</button></div></div>`).join('')}
+    <p class="hint">لا توافق إلا بعد التأكد البشري من استلام المبلغ فعلياً. رسالة واتساب أو صورة إيصال وحدها ليست إثبات استلام.</p></div>`;
 }
 
 function admDrivers() {
@@ -1450,13 +1488,14 @@ function admDrivers() {
   if (!drivers.length) return '<div class="panelc"><p class="hint">ما في كباتن مسجّلين لسا.</p></div>';
   return admTopups() + drivers.map(u => {
     const st = driverStats(u);
-    const tag = u.disabled ? '<span class="tag bad">موقوف</span>' : u.approved ? '<span class="tag ok">معتمد</span>' : '<span class="tag warn">بانتظار الموافقة</span>';
+    const tag = u.disabled ? '<span class="tag bad">موقوف</span>' : !u.approved ? '<span class="tag warn">بانتظار الموافقة الأولية</span>' : u.verified ? '<span class="tag ok">معتمد وموثق</span>' : '<span class="tag warn">بانتظار التوثيق</span>';
     const motor = u.vehicle === 'motor';
     return `<div class="panelc">
       <div class="drvtop"><div class="avatar">${initial(u.name)}</div><div><b>${esc(u.name)}</b><small>${esc(u.phone)}</small></div>${tag}</div>
       <div class="kv">
         <div><span>المركبة</span><b>${motor ? VEHICLES.motor.label : VEHICLES.car.label}</b></div>
         ${motor ? '' : `<div><span>نوع السيارة</span><b>${esc(u.carModel)}</b></div><div><span>رقم اللوحة</span><b>${esc(u.plate)}</b></div>`}
+        <div><span>معرّف الكابتن</span><b dir="ltr">${esc(u.captainCode || '—')}</b></div>
         <div><span>التوثيق</span><b>${u.verified ? '<span class="tag ok">موثق ✓</span>' : '<span class="tag warn">غير موثق</span>'}</b></div>
       </div>
       <div class="stats">
@@ -1465,16 +1504,16 @@ function admDrivers() {
         <div class="stat"><small>رصيده</small><b>${money(st.bal)}</b></div></div>
       <div class="kv"><div><span>التقييم</span><b>${st.rating} ★</b></div></div>
       <div class="row">
-        <button class="btn sm ${u.approved ? 'ghost' : 'go'}" data-a="approve" data-id="${u.id}">${u.approved ? 'إلغاء الاعتماد' : 'اعتماد'}</button>
-        <button class="btn sm ${u.verified ? 'ghost' : 'go'}" data-a="verify" data-id="${u.id}">${u.verified ? 'إلغاء التوثيق' : 'توثيق الكابتن'}</button>
-        <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'إيقاف'}</button>
-        <button class="btn sm ghost" data-a="payopen" data-id="${u.id}">شحن رصيد</button>
+        <button class="btn sm ${u.approved ? 'ghost' : 'go'}" data-a="approve" data-id="${esc(u.id)}">${u.approved ? 'إلغاء الاعتماد' : 'اعتماد'}</button>
+        <button class="btn sm ${u.verified ? 'ghost' : 'go'}" data-a="verify" data-id="${esc(u.id)}">${u.verified ? 'إلغاء التوثيق' : 'توثيق الكابتن'}</button>
+        <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${esc(u.id)}">${u.disabled ? 'إعادة التفعيل' : 'إيقاف'}</button>
+        <button class="btn sm ghost" data-a="payopen" data-id="${esc(u.id)}">شحن رصيد</button>
         <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a>
       </div>
-      <label>ملاحظة إدارية (ما بتظهر للكابتن)<textarea id="dnote-${u.id}" maxlength="300" placeholder="مثلاً: وثّقناه بالمكتب بتاريخ...">${esc(S.form['dnote-' + u.id] ?? u.adminNote ?? '')}</textarea></label>
-      <button class="btn sm ghost" data-a="notesave" data-id="${u.id}">حفظ الملاحظة</button>
-      ${S.payFor === u.id ? `<div class="row"><input id="payamt" inputmode="numeric" placeholder="المبلغ بالليرة الجديدة" value="${esc(S.form.payamt || '')}">
-        <button class="btn sm" style="flex:none" data-a="paysave" data-id="${u.id}">حفظ</button></div>` : ''}
+      <label>ملاحظة إدارية (ما بتظهر للكابتن)<textarea id="dnote-${esc(u.id)}" maxlength="300" placeholder="مثلاً: وثّقناه بالمكتب بتاريخ...">${esc(S.form['dnote-' + u.id] ?? u.adminNote ?? '')}</textarea></label>
+      <button class="btn sm ghost" data-a="notesave" data-id="${esc(u.id)}">حفظ الملاحظة</button>
+      ${S.payFor === u.id ? `<div class="row"><input id="payamt" inputmode="numeric" placeholder="المبلغ بالليرة الجديدة" value="${esc(S.form.payamt || '')}"><input id="paynote" placeholder="سبب التسوية الإدارية (إلزامي)" value="${esc(S.form.paynote || '')}">
+        <button class="btn sm" style="flex:none" data-a="paysave" data-id="${esc(u.id)}">تسجيل تسوية</button></div><small class="hint">للتصحيح الاستثنائي فقط، وليس بديلاً عن طلب الشحن عبر واتساب.</small>` : ''}
     </div>`;
   }).join('');
 }
@@ -1491,8 +1530,8 @@ function admUsers() {
       <div class="drvtop"><div class="avatar">${initial(u.name)}</div><div><b>${esc(u.name)}</b><small dir="ltr">${esc(u.phone)}</small></div>
         ${u.disabled ? '<span class="tag bad">محظور</span>' : `<span class="tag ${u.phoneVerified ? 'ok' : 'warn'}">${u.phoneVerified ? 'رقم مؤكَّد' : 'غير مؤكَّد'}</span>`}</div>
       <div class="kv"><div><span>النوع</span><b>${u.role === 'driver' ? 'كابتن' : 'راكب'}</b></div></div>
-      <div class="row"><button class="btn sm ${u.phoneVerified ? 'ghost' : 'go'}" data-a="pverify" data-id="${u.id}">${u.phoneVerified ? 'إلغاء التأكيد' : 'تأكيد الرقم يدوياً'}</button>
-        <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${u.id}">${u.disabled ? 'إعادة التفعيل' : 'حظر الحساب'}</button>
+      <div class="row"><button class="btn sm ${u.phoneVerified ? 'ghost' : 'go'}" data-a="pverify" data-id="${esc(u.id)}">${u.phoneVerified ? 'إلغاء التأكيد' : 'تأكيد الرقم يدوياً'}</button>
+        <button class="btn sm ${u.disabled ? 'go' : 'danger'}" data-a="suspend" data-id="${esc(u.id)}">${u.disabled ? 'إعادة التفعيل' : 'حظر الحساب'}</button>
         <a class="btn sm ghost" href="tel:${esc(u.phone)}">اتصال</a></div></div>`).join('') || '<div class="panelc"><p class="hint">ما في نتائج.</p></div>');
 }
 
@@ -1512,18 +1551,18 @@ function admReports() {
         <div><span>الحالة</span><b>${r.status === 'open' ? 'مفتوح' : 'تمت المعالجة'}</b></div></div>
       <div class="row"><a class="btn sm ghost" href="tel:${esc(r.reporterPhone)}">اتصال</a>
         <a class="btn sm ghost" href="https://wa.me/${waDigits(r.reporterPhone)}" target="_blank" rel="noopener">واتساب</a>
-        ${active ? `<button class="btn sm danger" data-a="ocancel" data-id="${o.id}">إلغاء الرحلة</button>` : ''}
-        <button class="btn sm ${r.status === 'open' ? 'go' : 'ghost'}" data-a="rpstate" data-id="${r.id}">${r.status === 'open' ? 'تمت المعالجة' : 'إعادة فتح'}</button></div></div>`;
+        ${active ? `<button class="btn sm danger" data-a="ocancel" data-id="${esc(o.id)}">إلغاء الرحلة</button>` : ''}
+        <button class="btn sm ${r.status === 'open' ? 'go' : 'ghost'}" data-a="rpstate" data-id="${esc(r.id)}">${r.status === 'open' ? 'تمت المعالجة' : 'إعادة فتح'}</button></div></div>`;
   }).join('');
 }
 
 function exportOrdersCsv() {
   const users = Object.fromEntries(S.adm.users.map(u => [u.id, u]));
-  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
+  const q = v => '"' + String(v ?? '').replace(/^(?=[=+\-@\t\r])/, "'").replace(/"/g, '""') + '"';
   const head = ['رقم الطلب', 'التاريخ', 'الحالة', 'المركبة', 'الراكب', 'هاتف الراكب', 'الكابتن', 'هاتف الكابتن', 'من', 'إلى', 'المسافة المتوقعة كم', 'المسافة الفعلية كم', 'الأجرة التقديرية (ليرة جديدة)', 'الأجرة النهائية (ليرة جديدة)', 'الخصم', 'عمولة المنصة', 'كود الخصم', 'التقييم'];
   const rows = [...S.adm.orders].sort((a, b) => ms(b) - ms(a)).map(o => {
     const d = users[o.driverId] || {};
-    return [o.id, new Date(ms(o)).toISOString().replace('T', ' ').slice(0, 16), STATUS_AR[o.status] || o.status, VEHICLES[o.vehicleType]?.label || '', o.customerName, o.customerPhone,
+    return [o.id, new Date(ms(o)).toISOString().replace('T', ' ').slice(0, 16), STATUS_AR[o.status] || o.status, VEHICLES[o.vehicleType]?.label || '', o.customerName, o.customerPhone || users[o.customerId]?.phone || '',
       d.name || o.driverFirstName || '', o.driverPhone || d.phone || '', o.pickupName, o.destName, Number(o.km || 0).toFixed(1), o.actualKm ?? '', o.fareNew || 0, fareOf(o), o.discountNew || 0,
       o.status === 'done' ? commOf(o) : 0, o.promoCode || '', o.rating || ''].map(q).join(',');
   });
@@ -1546,7 +1585,7 @@ function admOrders() {
       return `<div class="r"><span>${fmtDate(o)}<small>${VEHICLES[o.vehicleType]?.label || ''}</small></span>
         <span>${esc(o.customerName)}<small>${d ? esc(d.name) : '—'}</small></span>
         <span><span class="tag ${tg}">${STATUS_AR[o.status] || o.status}</span></span>
-        <span><b>${money(fareOf(o))}</b>${o.promoCode ? `<small>${esc(o.promoCode)}</small>` : ''}${['searching', 'accepted', 'ontrip'].includes(o.status) ? `<button class="btn sm danger" data-a="ocancel" data-id="${o.id}">إلغاء</button>` : ''}</span></div>`;
+        <span><b>${money(fareOf(o))}</b>${o.promoCode ? `<small>${esc(o.promoCode)}</small>` : ''}${['searching', 'accepted', 'ontrip'].includes(o.status) ? `<button class="btn sm danger" data-a="ocancel" data-id="${esc(o.id)}">إلغاء</button>` : ''}</span></div>`;
     }).join('')}</div></div>`;
 }
 
@@ -1584,7 +1623,6 @@ function admSettings() {
       <label class="chkrow"><input type="checkbox" id="verifyreq" ${(f.verifyreq ?? S.config.requirePhoneVerify) ? 'checked' : ''}>إلزام الجميع بتأكيد رقم الهاتف عبر تيليغرام</label>
       <label>اسم بوت تيليغرام (بدون @) <input id="tgbot" dir="ltr" autocomplete="off" placeholder="AlaYaminBot" value="${esc(f.tgbot ?? S.config.tgBot ?? '')}"></label>
       <p class="hint" style="margin-top:-4px">فعّلها بعد ما تشغّل البوت (شوف ملف تعليمات البوت). أي مستخدم ما أكّد رقمه بيطلع له شاشة التأكيد، وبتقدر تأكّد رقم أي شخص يدوياً من تبويب «المستخدمون».</p>
-      <label>رقم سيرياتيل كاش لاستلام الشحن <input id="topup" inputmode="tel" dir="ltr" value="${esc(f.topup ?? S.config.topupNumber ?? '')}"></label>
       <label>نص العرض (بيظهر للركاب، اتركه فاضي لإخفائه) <textarea id="offer">${esc(f.offer ?? S.config.offerText)}</textarea></label>
       <button class="btn" data-a="savecfg">حفظ الإعدادات</button>
       <p class="hint">العمولة بتنخصم من رصيد الكابتن المسبق بعد كل رحلة. تغييرها بيأثر على الرحلات الجديدة بس.</p></div>
@@ -1623,9 +1661,11 @@ const adminActions = {
   payopen: id => { S.payFor = S.payFor === id ? null : id; render(); },
   paysave: id => act(async () => {
     const amt = Math.round(num(S.form.payamt));
+    const note = String(S.form.paynote || '').trim().slice(0, 180);
     if (!(amt > 0)) throw new Error('msg:اكتب مبلغ صحيح.');
-    await addDoc(collection(db, 'payments'), { driverId: id, amountNew: amt, via: 'manual', createdAt: serverTimestamp(), by: S.user.uid });
-    S.form.payamt = ''; S.payFor = null; toast('تم شحن الرصيد');
+    if (note.length < 5) throw new Error('msg:اكتب سبب التسوية الإدارية بوضوح.');
+    await addDoc(collection(db, 'payments'), { driverId: id, amountNew: amt, via: 'admin_adjustment', note, createdAt: serverTimestamp(), by: S.user.uid });
+    S.form.payamt = S.form.paynote = ''; S.payFor = null; toast('تم تسجيل التسوية الإدارية');
   }),
   tpok: id => act(async () => {
     const t = S.adm.topups.find(x => x.id === id); if (!t || t.status !== 'pending') return;
@@ -1633,12 +1673,12 @@ const adminActions = {
     await runTransaction(db, async tx => {
       const cur = await tx.get(topRef);
       if (!cur.exists() || cur.data().status !== 'pending') throw new Error('msg:الطلب انعالج من قبل.');
-      tx.set(payRef, { driverId: t.driverId, amountNew: t.amountNew, via: 'syriatel', ref: t.ref, topupId: id, createdAt: serverTimestamp(), by: S.user.uid });
+      tx.set(payRef, { driverId: t.driverId, driverCode: t.driverCode || '', amountNew: t.amountNew, via: t.method === 'whatsapp_cash' ? 'whatsapp' : 'legacy_syriatel', topupId: id, createdAt: serverTimestamp(), by: S.user.uid });
       tx.update(topRef, { status: 'approved', paymentId: payRef.id, decidedAt: serverTimestamp() });
     });
     toast('تم شحن رصيد ' + t.driverName);
   }),
-  tpno: id => act(() => updateDoc(doc(db, 'topups', id), { status: 'rejected', decidedAt: serverTimestamp() })),
+  tpno: id => act(async () => { const t = S.adm.topups.find(x => x.id === id); if (!t || t.status !== 'pending') return; await updateDoc(doc(db, 'topups', id), { status: 'rejected', decidedAt: serverTimestamp() }); }),
   ptype: id => { S.promoType = id; render(); },
   pcreate: () => act(async () => {
     const code = (S.form.pcode || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
@@ -1786,7 +1826,13 @@ function bindPanel(p) {
   p.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => actions.rate(Number(b.dataset.rate)));
   p.querySelectorAll('[data-fav]').forEach(b => b.onclick = () => favTap(b.dataset.fav));
   p.querySelectorAll('[data-range]').forEach(b => b.onclick = () => { S.walletRange = b.dataset.range; render(); });
-  const q = p.querySelector('#q'); if (q) q.oninput = () => onSearchInput(q.value);
+  p.querySelectorAll('[data-tpm]').forEach(b => b.onclick = () => actions.tpm(b.dataset.tpm));
+  const q = p.querySelector('#q');
+  if (q) {
+    q.oninput = () => onSearchInput(q.value);
+    q.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); searchPlaces(q.value); } };
+  }
+  const searchGo = p.querySelector('#searchGo'); if (searchGo) searchGo.onclick = () => searchPlaces(q?.value || '');
   p.querySelectorAll('[data-f]').forEach(i => i.oninput = () => { S.form[i.dataset.f] = i.value; });
   const pc = p.querySelector('#pc'); if (pc) pc.oninput = () => { S.pcText = pc.value; };
 }
@@ -1963,7 +2009,7 @@ function drawerMenuHtml() {
 
   return `<div class="dr-head">
       <button class="dr-close" type="button" data-m="close" aria-label="إغلاق القائمة">${dI(DP.close)}</button>
-      <div class="dr-who"><div class="dr-av">${initial(p.name)}</div><div class="dr-nm"><b>${esc(p.name)}</b><small>${drv ? 'كابتن' : 'راكب'}</small></div></div>
+      <div class="dr-who"><div class="dr-av">${initial(p.name)}</div><div class="dr-nm"><b>${esc(p.name)}</b><small>${drv ? 'كابتن' : 'راكب'}</small>${drv && p.captainCode ? `<span class="dr-code" dir="ltr">${esc(p.captainCode)}</span>` : ''}</div></div>
       ${bal !== null ? `<div class="dr-bal"><span>رصيدك</span><b><bdi>${money(bal)}</bdi></b></div>` : ''}
       <i class="dr-strip" aria-hidden="true"></i>
     </div>
@@ -2100,7 +2146,21 @@ $('#drawer').addEventListener('touchend', () => { drawerTouchX = null; }, { pass
 
 $('#bell').onclick = askNotif;
 $('#menuBtn').onclick = () => (drawerOpen ? closeDrawer() : openDrawer());
-$('#sheetToggle').onclick = () => { sheetCollapsed = !sheetCollapsed; updateSheetToggle(); lastBottom = -1; updateMapInset(); };
+$('#sheetToggle').onclick = () => { if (sheetSwiped) { sheetSwiped = false; return; } sheetCollapsed = !sheetCollapsed; updateSheetToggle(); lastBottom = -1; updateMapInset(); };
+let sheetSwiped = false, sheetY0 = null;
+{
+  const tg = $('#sheetToggle');
+  tg.addEventListener('touchstart', e => { sheetY0 = e.touches[0].clientY; }, { passive: true });
+  tg.addEventListener('touchend', e => {
+    if (sheetY0 == null) return;
+    const dy = e.changedTouches[0].clientY - sheetY0; sheetY0 = null;
+    if (Math.abs(dy) > 36 && !wide()) {
+      sheetSwiped = true; setTimeout(() => { sheetSwiped = false; }, 400);
+      sheetCollapsed = dy > 0; updateSheetToggle(); lastBottom = -1; updateMapInset();     // سحب لتحت = طي، لفوق = فتح
+    }
+  }, { passive: true });
+  tg.addEventListener('touchcancel', () => { sheetY0 = null; }, { passive: true });
+}
 
 new ResizeObserver(() => requestAnimationFrame(updateMapInset)).observe($('#sheet'));
 addEventListener('resize', () => { if (wide()) sheetCollapsed = false; updateSheetToggle(); lastBottom = -1; updateMapInset(); M?.resize(); });
@@ -2137,6 +2197,11 @@ addEventListener('appinstalled', () => {
   deferredInstall = null; S.canInstall = false; toast('انثبّت التطبيق. بتلاقيه عشاشتك');
   const au = document.getElementById('auth'); if (au && !au.hidden) renderAuth();
 });
+setInterval(() => {
+  const b = document.getElementById('shiftBadge'); if (!b) return;
+  const ok = inTopupShift(); b.className = 'status ' + (ok ? 'ok' : 'err'); b.textContent = shiftText(ok);
+  const btn = document.getElementById('tpBtn'); if (btn) btn.disabled = S.busy || !ok;
+}, 30000);
 addEventListener('online', () => toast('رجع النت، كمّل مشوارك'));
 addEventListener('offline', () => toast('النت قطع عنّا، تأكد من الاتصال', true));
 registerSW();

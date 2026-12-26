@@ -24,3 +24,12 @@ export const PAYMENT_RULES = {
   shiftEndHour: 24,                // نهاية الدوام 12:00 ليلاً
   timeZone: "Asia/Damascus"        // (UTC+3). إذا غيّرت الدوام لازم تعدّل كمان firestore.rules
 };
+
+/* القيم الافتراضية المشتركة لإعدادات التطبيق؛ تبقى متوافقة مع fallback في firestore.rules. */
+export const DEFAULT_APP_CONFIG = Object.freeze({
+  commissionPct: 5,
+  offerText: '',
+  topupNumber: '',
+  requirePhoneVerify: false,
+  tgBot: ''
+});
