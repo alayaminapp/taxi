@@ -600,3 +600,20 @@ a.btn{text-decoration:none;text-align:center}
 .dr-nm .dr-code{display:inline-block;margin-inline-start:6px;font-size:11.5px;font-weight:700;padding:1px 8px;border-radius:99px;background:rgba(255,255,255,.14);color:#fff;user-select:all}
 .tabs2{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .fare .note{justify-content:center;text-align:center;font-size:12.5px;color:var(--muted);background:var(--soft)}
+
+/* ===== واجهة 2.2: لمسة تصميم ===== */
+.sheet{border-radius:28px 28px 0 0;border-top:3px solid var(--taxi)}
+@media (min-width:820px){.sheet{border-radius:24px}}
+#panel h2{font-weight:800;font-size:21px}
+.svc{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.svc button{display:grid;justify-items:center;gap:2px;padding:14px 8px;border:2px solid var(--line);border-radius:20px;background:var(--soft);color:var(--ink);font:inherit;cursor:pointer;transition:transform .15s,border-color .2s}
+.svc button:active{transform:scale(.96)}
+.svc button[aria-pressed="true"]{border-color:var(--taxi);background:linear-gradient(145deg,#14313A,#24606B);color:#fff;box-shadow:0 8px 20px rgba(20,49,58,.28)}
+.svc svg{width:46px;height:46px;fill:currentColor}
+.svc [aria-pressed="true"] svg{color:var(--taxi)}
+.svc svg .w{fill:var(--panel);stroke:currentColor;stroke-width:1.8}
+.svc svg .w2,.svc svg .ln{fill:none;stroke:currentColor;stroke-width:2}
+.svc small{font-size:12px;opacity:.8}
+.btn:not(.ghost):not(.link):not(.danger):not(.go){background:linear-gradient(135deg,#FFCB1F,#F2B705);box-shadow:0 6px 16px rgba(242,183,5,.32)}
+.vcard[aria-pressed="true"]{box-shadow:0 8px 18px rgba(242,183,5,.25)}
+.onote input{display:block;width:100%;margin-top:4px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:var(--soft);color:var(--ink);font:inherit}

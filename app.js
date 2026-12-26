@@ -879,12 +879,12 @@ async function act(fn) {
 }
 
 const orderRef = id => doc(db, 'orders', id);
-const phones = new Map();
+const phones = new Map(), recips = new Map();
 function loadPhone(o) {
   if (!o || o.customerPhone || phones.has(o.id)) return;
   phones.set(o.id, '');
   getDoc(doc(db, 'orders', o.id, 'private', 'contact'))
-    .then(s => { phones.set(o.id, s.data()?.phone || ''); render(); })
+    .then(s => { const c = s.data() || {}; phones.set(o.id, c.phone || ''); recips.set(o.id, c); render(); })
     .catch(() => phones.delete(o.id));
 }
 
@@ -943,6 +943,9 @@ const actions = {
   }),
   removePromo: () => { S.promo = null; render(); },
   order: () => act(async () => {
+    const isParcel = S.vehicle === 'motor';
+    const pdesc = (S.form.pdesc || '').trim().slice(0, 140), toName = (S.form.pname || '').trim().slice(0, 60), toPhone = toE164(S.form.pphone);
+    if (isParcel && (!pdesc || !toName || !toPhone)) throw new Error('msg:اكتب وصف الطرد واسم المستلم ورقم صحيح.');
     const [pn, dn] = [S.pickupName || await placeName(S.pickup), S.destName || await placeName(S.dest)];
     const route = simplify(S.route || [], 60).map(([lat, lng]) => ({ lat: +lat.toFixed(5), lng: +lng.toFixed(5) }));
     const base = fareNew(S.km, S.vehicle), disc = discountOf(base);
@@ -952,13 +955,14 @@ const actions = {
       pickup: S.pickup, dest: S.dest, pickupName: pn, destName: dn, route,
       km: S.km, vehicleType: S.vehicle, paymentMethod: S.paymentMethod || 'cash', paymentStatus: 'unpaid', fareNew: base - disc, discountNew: disc, promoCode: S.promo ? S.promo.code : null,
       ...((S.form.onote || '').trim() ? { note: S.form.onote.trim().slice(0, 140) } : {}),
+      ...(isParcel ? { parcel: pdesc } : {}),
       status: 'searching', createdAt: serverTimestamp()
     });
-    batch.set(doc(db, 'orders', ref.id, 'private', 'contact'), { phone: S.profile.phone });
+    batch.set(doc(db, 'orders', ref.id, 'private', 'contact'), { phone: S.profile.phone, ...(isParcel ? { toName, toPhone } : {}) });
     batch.set(doc(db, 'customerLocks', S.user.uid), { orderId: ref.id });
     if (S.promo) batch.set(doc(db, 'promoUses', S.user.uid + '_' + S.promo.code), { orderId: ref.id, code: S.promo.code });
     await batch.commit();
-    S.promo = null; S.form.onote = '';
+    S.promo = null; S.form.onote = S.form.pdesc = S.form.pname = S.form.pphone = '';
   }),
   cancel: () => { S.confirmCancel = true; render(); },
   cancelno: () => { S.confirmCancel = false; render(); },
@@ -1112,6 +1116,12 @@ const unverifiedWarn = o => (o.driverFirstName && !o.driverVerified)
 
 /* ملاحظة الراكب للكابتن */
 const noteBox = o => (o && o.note) ? `<div class="note" style="margin-top:2px"><b>ملاحظة الراكب:</b> ${esc(o.note)}</div>` : '';
+
+const parcelBox = o => {
+  if (!o || !o.parcel) return '';
+  const c = recips.get(o.id);
+  return `<div class="status"><b>طرد:</b> ${esc(o.parcel)}</div>${c?.toPhone ? person(c.toName, 'المستلم', c.toPhone) : ''}`;
+};
 
 /* زر الإبلاغ / الطوارئ أثناء الرحلة (للراكب والكابتن) */
 function reportBlock(o) {
@@ -1293,17 +1303,23 @@ function authSheetHtml() {
     ${idx === 0 ? `<button type="button" class="btn link" id="swap">عندي حساب؟ سجّل دخولك</button>` : ''}${idx === 0 ? install + legal : ''}`;
 }
 
+const parcelForm = () => [['pdesc', 'شو الطرد؟', 'مثلاً: ظرف أوراق', 140, 'text'], ['pname', 'اسم المستلم', 'الاسم', 60, 'text'], ['pphone', 'رقم المستلم', '09xx xxx xxx', 16, 'tel']]
+  .map(([id, label, ph, max, mode]) => `<label class="onote">${label}<input id="${id}" data-f="${id}" inputmode="${mode}" maxlength="${max}" placeholder="${ph}" value="${esc(S.form[id] || '')}"></label>`).join('')
+  + '<p class="hint">أجرة التوصيل بيدفعها المرسل نقداً للكابتن عند الاستلام.</p>';
+
 function customerView() {
   const o = visibleOrder();
   if (o && o.status === 'done')
-    return `${stepper('done')}<h2>وصلت بالسلامة</h2>
+    return `${stepper('done')}<h2>${o.parcel ? 'وصل الطرد' : 'وصلت بالسلامة'}</h2>
       <div class="status ok">الحمد لله عالسلامة! الأجرة: <b>${money(fareOf(o))}</b></div>${doneSummary(o)}
       ${o.driverFirstName ? driverCard(o) : ''}
       <div><h3 style="text-align:center;margin-bottom:6px">${o.rating ? 'شكراً على تقييمك' : 'كيف كان المشوار؟'}</h3>${stars(o)}</div>
       ${tripCard(o.pickupName, o.destName)}
       <button class="btn" data-act="dismiss">مشوار جديد</button>`;
   if (o) {
-    const msg = { searching: 'عم ندوّر لك على أقرب كابتن...', accepted: 'الكابتن قبل طلبك وهو جاييك.', ontrip: 'الرحلة شغالة. الله يسلمك!' }[o.status];
+    const msg = (o.parcel
+      ? { searching: 'عم ندوّر على أقرب كابتن لطردك...', accepted: 'الكابتن جايي يستلم الطرد.', ontrip: 'طردك بالطريق للمستلم.' }
+      : { searching: 'عم ندوّر لك على أقرب كابتن...', accepted: 'الكابتن قبل طلبك وهو جاييك.', ontrip: 'الرحلة شغالة. الله يسلمك!' })[o.status];
     const eta = etaText(o);
     return `${stepper(o.status)}${o.status === 'searching' ? radar(o.vehicleType) : ''}
       <div class="status ${o.status === 'searching' ? '' : 'ok'}">${msg}${eta ? `<br><span class="eta">${eta}</span>` : ''}</div>
@@ -1318,8 +1334,8 @@ function customerView() {
   }
 
   if (S.pickup && S.dest) {
-    const cards = `<div class="vcards">${Object.entries(VEHICLES).filter(([k]) => k === 'car').map(([k, v]) =>
-      `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${v.label}</b><small>${money(perKmOf(k))} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
+    const cards = `<div class="vcards">${Object.entries(VEHICLES).map(([k, v]) =>
+      `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${k === 'motor' ? 'توصيل طرد' : 'تاكسي'}</b><small>${money(perKmOf(k))} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
     const paymentRow = `<div class="payment-choice"><h3>طريقة دفع الأجرة</h3><div class="roles"><button type="button" data-payment="cash" aria-pressed="${S.paymentMethod === 'cash'}">نقداً للكابتن<small>متاح الآن</small></button><button type="button" data-payment="online" aria-pressed="${S.paymentMethod === 'online'}" disabled>دفع إلكتروني<small>بانتظار تفعيل بوابة الدفع</small></button></div><p class="hint">الدفع الإلكتروني لن يُفعّل قبل ربط مزود دفع معتمد وتأكيد العملية من الخادم.</p></div>`;
     const promoRow = S.promo
       ? `<div class="status ok promo"><span>كود <b>${esc(S.promo.code)}</b> مطبّق</span><button class="btn link" data-act="removePromo">إزالة</button></div>`
@@ -1329,9 +1345,9 @@ function customerView() {
       ${tripCard(S.pickupName || 'عم نحدد العنوان...', S.destName || 'عم نحدد العنوان...')}
       ${cards}
       ${paymentRow}
-      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : promoRow + fareBox(S.km, S.vehicle, { discount: discountOf(fareNew(S.km, S.vehicle)), code: S.promo && S.promo.code })}${S.km == null ? '' : noteRow}${errBox()}
+      ${S.km == null ? '<p class="hint">عم نحسب الطريق...</p>' : promoRow + fareBox(S.km, S.vehicle, { discount: discountOf(fareNew(S.km, S.vehicle)), code: S.promo && S.promo.code })}${S.km == null ? '' : (S.vehicle === 'motor' ? parcelForm() : '') + noteRow}${errBox()}
       <div class="row">
-        <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'ثانية بس...' : 'اطلب ' + VEHICLES[S.vehicle].label}</button>
+        <button class="btn" data-act="order" ${S.km == null || S.busy ? 'disabled' : ''}>${S.busy ? 'ثانية بس...' : (S.vehicle === 'motor' ? 'أرسل الطرد' : 'اطلب تاكسي')}</button>
         <button class="btn ghost" data-act="reset">إعادة التحديد</button>
       </div>`;
   }
@@ -1340,8 +1356,10 @@ function customerView() {
   const hist = S.orders.filter(x => x.status === 'done').sort((a, b) => ms(b) - ms(a)).slice(0, 3);
   const offer = isP && S.config.offerText && !S.offerHidden
     ? `<div class="offer"><div><b>عرض</b><p>${esc(S.config.offerText)}</p></div><button data-act="hideOffer" aria-label="إخفاء">✕</button></div>` : '';
-  return `<h2>${isP ? `وين رايح يا ${esc(firstName(S.profile.name))}؟` : 'وين بدك توصل؟'}</h2>
+  return `<h2>${isP ? `${S.vehicle === 'motor' ? 'من وين ناخد الطرد' : 'وين رايح'} يا ${esc(firstName(S.profile.name))}؟` : 'وين بدك توصل؟'}</h2>
     ${offer}
+    ${isP ? `<div class="svc">${[['car', 'تاكسي', 'مشوارك بالسيارة'], ['motor', 'توصيل طرد', 'غراضك عالموتور']].map(([k, t, d]) =>
+      `<button type="button" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${t}</b><small>${d}</small></button>`).join('')}</div>` : ''}
     ${searchBox()}
     ${favRow()}
     ${!isP ? `<div class="status ok">الانطلاق: ${esc(S.pickupName || 'تم التحديد')}</div>` : ''}
@@ -1425,16 +1443,16 @@ function driverView() {
       <button class="btn" data-act="dismiss">تمام</button>`;
   if (mine && o.status === 'accepted')
     return `${stepper('accepted')}<div class="status ok">قبلت الطلب. روح لنقطة الانطلاق (الخضراء).</div>
-      ${person(o.customerName, 'الراكب', o.customerPhone || phones.get(o.id) || '')}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
+      ${person(o.customerName, 'الراكب', o.customerPhone || phones.get(o.id) || '')}${parcelBox(o)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${orderFare(o)}${errBox()}
       ${reportBlock(o)}
       <button class="btn" data-act="start" ${S.busy ? 'disabled' : ''}>بدء الرحلة</button>`;
   if (mine && o.status === 'ontrip')
     return `${stepper('ontrip')}<div class="status ok">الرحلة شغالة. توجه للوجهة (الحمرا).</div>
-      ${odoDriverBox(o)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${errBox()}
+      ${odoDriverBox(o)}${parcelBox(o)}${noteBox(o)}${tripCard(o.pickupName, o.destName)}${navigationCard(o)}${errBox()}
       ${reportBlock(o)}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
-    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${myPos ? `<div class="status ok">يبعد عنك ${distTo(o).toFixed(1)} كم تقريباً</div>` : ''}${tripCard(o.pickupName, o.destName)}${noteBox(o)}${orderFare(o)}${errBox()}
+    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${myPos ? `<div class="status ok">يبعد عنك ${distTo(o).toFixed(1)} كم تقريباً</div>` : ''}${tripCard(o.pickupName, o.destName)}${parcelBox(o)}${noteBox(o)}${orderFare(o)}${errBox()}
       <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
       <button class="btn ghost" data-act="reject">رفض</button></div>`;
   if (S.driverPage === 'wallet') return walletView();
