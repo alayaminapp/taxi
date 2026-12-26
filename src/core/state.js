@@ -4,7 +4,7 @@ import { DEFAULT_APP_CONFIG } from '../../config.js';
  * الحالة المشتركة والتفضيلات المحلية لتطبيق على يمين.
  * هذه الوحدة لا تستورد واجهات أو خدمات Firebase؛ مهمتها حفظ حالة الواجهة فقط.
  */
-export const APP_VERSION = '2.1.2';
+export const APP_VERSION = '2.2.0';
 
 export const PREF = {
   get(key, fallback) {
