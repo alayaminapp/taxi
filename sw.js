@@ -3,7 +3,7 @@
    - الشبكة أولاً: دايماً بيجيب آخر نسخة إذا في إنترنت.
    - لا يتدخل بطلبات Firebase والخرائط والخدمات الخارجية.
    غيّر رقم VERSION عند كل تحديث كبير لتنمسح النسخة القديمة. */
-const VERSION = 'v2.1.2';
+const VERSION = 'v2.1.3';
 const CACHE = 'ala-yamin-' + VERSION;
 const SHELL = [
   './', 'index.html', 'style.css', 'legal.css', 'app.js', 'config.js',

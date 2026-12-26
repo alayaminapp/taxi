@@ -550,12 +550,36 @@ function discountOf(base) {
 }
 const finalFare = type => { const b = fareNew(S.km, type); return b - discountOf(b); };
 
+/* ---------- الكابتن القريب ----------
+   الطلب بيظهر أولاً للقريبين، وإذا ما انقبل بيتوسّع النطاق. */
+let myPos = null, seenNear = new Set();
+const distTo = o => myPos ? haversine(myPos, o.pickup) : null;
+const radiusFor = o => { const age = (Date.now() - ms(o)) / 1000; return age < 45 ? 3 : age < 90 ? 7 : 25; };
+const nearbyOpen = () => !myPos ? S.open
+  : S.open.filter(o => distTo(o) <= radiusFor(o)).sort((a, b) => distTo(a) - distTo(b));
+function alertNearby() {
+  if (!S.available || (S.myOrder && ACTIVE.includes(S.myOrder.status))) return;
+  const fresh = nearbyOpen().filter(o => !seenNear.has(o.id) && !S.skipped.has(o.id));
+  if (!fresh.length) return;
+  fresh.forEach(o => seenNear.add(o.id));
+  beep(); toast('وصلك طلب قريب منك'); notify('طلب جديد', 'في راكب قريب منك. افتح التطبيق لتقبله.', 'new-order');
+}
+function refreshNearby() {
+  if (S.profile?.role !== 'driver' || !S.available) return;
+  const done = () => { alertNearby(); syncMap(); render(); };
+  if (!navigator.geolocation) return done();
+  navigator.geolocation.getCurrentPosition(
+    p => { myPos = { lat: p.coords.latitude, lng: p.coords.longitude }; done(); },
+    done, { enableHighAccuracy: true, maximumAge: 15000, timeout: 10000 });
+}
+setInterval(refreshNearby, 20000);
+
 /* ---------- أي طلب نعرض الحين؟ ---------- */
 function visibleOrder() {
   const o = S.myOrder;
   if (o && ACTIVE.includes(o.status)) return o;
   if (o && o.status === 'done' && o.id !== S.dismissed && Date.now() - (o.doneAt || ms(o)) < 30 * 60 * 1000) return o;
-  if (S.profile?.role === 'driver' && S.available) return S.open.find(x => !S.skipped.has(x.id)) || null;
+  if (S.profile?.role === 'driver' && S.available) return nearbyOpen().find(x => !S.skipped.has(x.id)) || null;
   return null;
 }
 const selecting = () => S.profile?.role === 'customer' && !visibleOrder() && !(S.pickup && S.dest);
@@ -669,11 +693,7 @@ function syncOpenListener() {
   if (canWork() && !openUnsub) {
     openUnsub = onSnapshot(query(collection(db, 'orders'), where('status', '==', 'searching'), where('vehicleType', '==', S.profile.vehicle)), snap => {
       S.open = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => ms(a) - ms(b));
-      const fresh = S.open.filter(o => !prevOpen.has(o.id) && !S.skipped.has(o.id));
-      if (S.available && fresh.length && !(S.myOrder && ACTIVE.includes(S.myOrder.status))) {
-        beep(); toast('وصلك طلب جديد'); notify('طلب جديد', 'وصلك طلب جديد من راكب. افتح التطبيق لتقبله.', 'new-order');
-      }
-      prevOpen = new Set(S.open.map(o => o.id));
+      alertNearby();
       syncMap(); render();
     }, onErr);
   } else if (!canWork() && openUnsub) { openUnsub(); openUnsub = null; S.open = []; }
@@ -1023,8 +1043,8 @@ const actions = {
     if (!S.available && !hasCredit()) { toast('رصيدك صفر. اشحن رصيدك أولاً لتستقبل الطلبات.', true); S.driverPage = 'wallet'; render(); return; }
     S.available = !S.available;
     if (S.available && !S.audio) { try { S.audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} }
-    prevOpen = new Set(S.open.map(o => o.id));
-    syncMap(); render();
+    seenNear = new Set();
+    syncMap(); render(); refreshNearby();
   }
 };
 
@@ -1298,7 +1318,7 @@ function customerView() {
   }
 
   if (S.pickup && S.dest) {
-    const cards = `<div class="vcards">${Object.entries(VEHICLES).map(([k, v]) =>
+    const cards = `<div class="vcards">${Object.entries(VEHICLES).filter(([k]) => k === 'car').map(([k, v]) =>
       `<button class="vcard" data-veh="${k}" aria-pressed="${S.vehicle === k}">${vIcon(k)}<b>${v.label}</b><small>${money(perKmOf(k))} / كم</small>${S.km != null ? `<span class="est">≈ ${money(finalFare(k))}</span>` : ''}</button>`).join('')}</div>`;
     const paymentRow = `<div class="payment-choice"><h3>طريقة دفع الأجرة</h3><div class="roles"><button type="button" data-payment="cash" aria-pressed="${S.paymentMethod === 'cash'}">نقداً للكابتن<small>متاح الآن</small></button><button type="button" data-payment="online" aria-pressed="${S.paymentMethod === 'online'}" disabled>دفع إلكتروني<small>بانتظار تفعيل بوابة الدفع</small></button></div><p class="hint">الدفع الإلكتروني لن يُفعّل قبل ربط مزود دفع معتمد وتأكيد العملية من الخادم.</p></div>`;
     const promoRow = S.promo
@@ -1414,7 +1434,7 @@ function driverView() {
       ${reportBlock(o)}
       <button class="btn" data-act="end" ${S.busy ? 'disabled' : ''}>إنهاء الرحلة</button>`;
   if (o)
-    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${tripCard(o.pickupName, o.destName)}${noteBox(o)}${orderFare(o)}${errBox()}
+    return `<h2>طلب جديد من ${esc(firstName(o.customerName))}</h2>${myPos ? `<div class="status ok">يبعد عنك ${distTo(o).toFixed(1)} كم تقريباً</div>` : ''}${tripCard(o.pickupName, o.destName)}${noteBox(o)}${orderFare(o)}${errBox()}
       <div class="row"><button class="btn go" data-act="accept" ${S.busy ? 'disabled' : ''}>قبول</button>
       <button class="btn ghost" data-act="reject">رفض</button></div>`;
   if (S.driverPage === 'wallet') return walletView();
