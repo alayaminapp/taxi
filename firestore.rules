@@ -3,7 +3,7 @@ rules_version = '2';
 /* ===========================================================================
    قواعد أمان Firestore لتطبيق «على يمين»
    انسخها كاملة إلى: Firebase Console > Firestore Database > Rules > Publish
-   لازم إيميل المدير هون يكون نفس ADMIN_EMAILS بملف js/config.js
+   المدير محدد هون بالـ UID، ولازم يكون لنفس حساب الإيميل الموجود بـ ADMIN_EMAILS بملف config.js
    =========================================================================== */
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -12,7 +12,7 @@ service cloud.firestore {
     function signedIn() { return request.auth != null; }
 
     function isAdmin() {
-      return signedIn() && request.auth.token.email in ['hade.com.1265@gmail.com'];
+      return signedIn() && request.auth.uid in ['I4O9qJ4F48O2vwrlGjXM8Z9FATW2'];
     }
 
     function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
@@ -29,9 +29,13 @@ service cloud.firestore {
     function isActiveCustomer() {
       return userExists() && me().role == 'customer' && me().get('disabled', false) == false && phoneOk();
     }
-    function isActiveDriver() {
+    function isApprovedDriver() {
       return userExists() && me().role == 'driver' && me().get('approved', false) == true
              && me().get('disabled', false) == false && phoneOk();
+    }
+    // اعتماد التسجيل الأولي لا يكفي لاستقبال الرحلات؛ يلزم اعتماد الوثائق أيضاً.
+    function isActiveDriver() {
+      return isApprovedDriver() && me().get('verified', false) == true;
     }
 
     function isStr(v, min, max) { return v is string && v.size() >= min && v.size() <= max; }
@@ -73,7 +77,7 @@ service cloud.firestore {
                  && d.vehicle in ['car', 'motor']
                  && d.approved == false          // السائق ما بيقدر يعتمد نفسه
                  && d.disabled == false
-                 && (!('captainCode' in d) || d.captainCode.matches('CAP-[A-Z0-9]{6}'))   // مافي balance: الرصيد بيجي من دفعات الإدارة فقط
+                 && (!('captainCode' in d) || d.captainCode == 'CAP-' + request.auth.uid[request.auth.uid.size() - 6 : request.auth.uid.size()].upper())   // مافي balance: الرصيد بيجي من دفعات الإدارة فقط
                  && (d.vehicle == 'motor' || (isStr(d.carModel, 1, 40) && isStr(d.plate, 1, 20)))));
     }
 
@@ -93,23 +97,64 @@ service cloud.firestore {
         || (signedIn() && request.auth.uid == uid
             && resource.data.role == 'driver' && !('captainCode' in resource.data)
             && changedKeys().hasOnly(['captainCode'])
-            && request.resource.data.captainCode.matches('CAP-[A-Z0-9]{6}'));
-      allow delete: if isAdmin();
+            && request.resource.data.captainCode == 'CAP-' + request.auth.uid[request.auth.uid.size() - 6 : request.auth.uid.size()].upper());
+      allow delete: if false;   // الحذف كان يلغي الحظر؛ استعمل «حظر الحساب»
     }
 
     /* ---------- الطلبات ---------- */
+    function orderPath(id) { return /databases/$(database)/documents/orders/$(id); }
+    // قفل: رحلة نشطة واحدة فقط (القفل القديم لازم يكون على رحلة منتهية)
+    function lockFree(path) {
+      return !exists(path) || !exists(orderPath(get(path).data.orderId))
+        || get(orderPath(get(path).data.orderId)).data.status in ['done', 'cancelled'];
+    }
+    // كود الخصم بيرجع متاح فقط إذا الطلب السابق انلغى (المكتمل بيعتبر استخدام)
+    function promoFree(path) {
+      return !exists(path) || get(orderPath(get(path).data.orderId)).data.status == 'cancelled';
+    }
+    function customerLock() { return /databases/$(database)/documents/customerLocks/$(request.auth.uid); }
+    function driverLock() { return /databases/$(database)/documents/driverLocks/$(request.auth.uid); }
+    function promoUse(code) { return /databases/$(database)/documents/promoUses/$(request.auth.uid + '_' + code); }
+    function inSyria(p) { return p.lat >= 32.0 && p.lat <= 37.6 && p.lng >= 35.4 && p.lng <= 42.6; }
+    // المسافة المرسلة ما بتصير أقصر بكتير من الخط المستقيم بين النقطتين
+    function kmPlausible(d) {
+      let y = (d.pickup.lat - d.dest.lat) * 111;
+      let x = (d.pickup.lng - d.dest.lng) * 91;
+      return d.km >= math.sqrt(y * y + x * x) * 0.8 - 0.3;
+    }
+    // الأجرة + الخصم لازم يطابقوا سعر الإدارة
+    function priceOk(d) {
+      let raw = d.km * ratePerKm(d.vehicleType);
+      let base = raw > minFareNow() ? raw : minFareNow();
+      return math.abs(d.fareNew + d.discountNew - base) <= 6;
+    }
+    function promoValid(d) {
+      let p = get(/databases/$(database)/documents/promos/$(d.promoCode)).data;
+      let total = d.fareNew + d.discountNew;
+      return p.active == true
+        && (p.get('expiresAt', null) == null || p.expiresAt > request.time.toMillis())
+        && (p.type == 'percent'
+              ? math.abs(d.discountNew - total * p.value / 100) <= 6
+              : d.discountNew == (p.value < total ? p.value : total))
+        && promoFree(promoUse(d.promoCode))
+        && existsAfter(promoUse(d.promoCode));
+    }
+    function discountOk(d) {
+      return d.get('promoCode', null) == null ? d.discountNew == 0 : promoValid(d);
+    }
     function validNewOrder(d) {
-      return d.keys().hasAll(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'km',
+      return d.keys().hasAll(['customerId', 'customerName', 'pickup', 'dest', 'km',
                               'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew', 'status', 'createdAt'])
-        && d.keys().hasOnly(['customerId', 'customerName', 'customerPhone', 'pickup', 'dest', 'pickupName', 'destName',
+        && d.keys().hasOnly(['customerId', 'customerName', 'pickup', 'dest', 'pickupName', 'destName',
                              'route', 'km', 'vehicleType', 'paymentMethod', 'paymentStatus', 'fareNew', 'discountNew',
-                             'promoCode', 'note', 'status', 'createdAt'])
+                             'promoCode', 'note', 'parcel', 'status', 'createdAt'])
         && d.customerId == request.auth.uid
         && d.customerName == me().name
-        && d.customerPhone == me().phone
         && d.status == 'searching'
         && d.vehicleType in ['car', 'motor']
         && d.paymentMethod == 'cash'
+        // السيارة للركاب، والموتور للطرود فقط
+        && (d.vehicleType == 'motor' ? ('parcel' in d && isStr(d.parcel, 1, 140)) : !('parcel' in d))
         && d.paymentStatus == 'unpaid'
         && d.pickup is map && d.pickup.lat is number && d.pickup.lng is number
         && d.dest is map && d.dest.lat is number && d.dest.lng is number
@@ -121,6 +166,8 @@ service cloud.firestore {
         && (!('destName' in d) || isStr(d.destName, 0, 300))
         && (!('promoCode' in d) || d.promoCode == null || isStr(d.promoCode, 1, 40))
         && (!('note' in d) || isStr(d.note, 1, 140))
+        && inSyria(d.pickup) && inSyria(d.dest) && kmPlausible(d)
+        && priceOk(d) && discountOk(d)
         && d.createdAt == request.time;
     }
 
@@ -132,11 +179,19 @@ service cloud.firestore {
     function customerMayRate() {
       return changedKeys().hasOnly(['rating'])
         && resource.data.status == 'done'
-        && request.resource.data.rating is number
+        && !('rating' in resource.data)
+        && request.resource.data.rating is int
         && request.resource.data.rating >= 1 && request.resource.data.rating <= 5;
     }
     function driverMayAccept() {
       return isActiveDriver()
+        && request.resource.data.keys().hasAll(['driverFirstName', 'driverVehicle', 'driverCar', 'driverPlate', 'driverPhone', 'commissionPct'])
+        && request.resource.data.driverFirstName == me().name.split(' ')[0]
+        && request.resource.data.driverCar == me().get('carModel', '')
+        && request.resource.data.driverPlate == me().get('plate', '')
+        && request.resource.data.driverPhone == me().phone
+        && lockFree(driverLock())
+        && getAfter(driverLock()).data.orderId == resource.id
         && resource.data.status == 'searching'
         && me().vehicle == resource.data.vehicleType
         && changedKeys().hasOnly(['status', 'driverId', 'driverCode', 'driverFirstName', 'commissionPct',
@@ -146,29 +201,29 @@ service cloud.firestore {
         && request.resource.data.driverVehicle == me().vehicle
         && (!('driverCode' in request.resource.data) || request.resource.data.driverCode == me().get('captainCode', ''))
         && request.resource.data.commissionPct == commissionNow()   // السائق ما بيقدر يغيّر العمولة
-        && (!('driverPhone' in request.resource.data) || request.resource.data.driverPhone == me().phone)
-        && (!('driverVerified' in request.resource.data)
-            || request.resource.data.driverVerified == (me().get('verified', false) == true));   // ما بيقدر يدّعي إنه موثق
+        && me().get('verified', false) == true
+        && request.resource.data.driverVerified == true; // لا قبول قبل اعتماد الوثائق
     }
     function driverMayRunTrip() {
       return resource.data.driverId == request.auth.uid
         && (
           (changedKeys().hasOnly(['status'])
              && resource.data.status == 'accepted' && request.resource.data.status == 'ontrip')
-          || (changedKeys().hasOnly(['status', 'doneAt', 'actualKm', 'finalFareNew'])
-             && resource.data.status in ['accepted', 'ontrip'] && request.resource.data.status == 'done'
+          || (changedKeys().hasOnly(['status', 'doneAt', 'actualKm', 'finalFareNew', 'fareConfirmedAt', 'fareConfirmationSource'])
+             && resource.data.status == 'ontrip' && request.resource.data.status == 'done'
              && request.resource.data.doneAt is number
-             // الأجرة النهائية بتنحسب من العدّاد: المسافة الفعلية × سعر الكيلومتر الحالي (أو الحد الأدنى)، مع نسبة خصم الطلب.
-             // المسافة والأجرة لازم يجوا مع بعض، والأجرة لازم تطابق الحساب (فرق التقريب لأقرب 5 بس)
-             && (!('finalFareNew' in request.resource.data) || (
-                   'actualKm' in request.resource.data
-                   && request.resource.data.actualKm is number
-                   && request.resource.data.actualKm >= 0 && request.resource.data.actualKm <= 500
-                   && request.resource.data.actualKm <= resource.data.km * 3 + 5
-                   && request.resource.data.finalFareNew is number
-                   && request.resource.data.finalFareNew >= 0
-                   && meterFareMatches()))
-             && (!('actualKm' in request.resource.data) || 'finalFareNew' in request.resource.data))
+             && request.resource.data.actualKm is number
+             && request.resource.data.actualKm >= 0 && request.resource.data.actualKm <= 500
+             && request.resource.data.finalFareNew is number
+             && request.resource.data.finalFareNew >= 0
+             && request.resource.data.fareConfirmedAt is number
+             // الأجرة النهائية = العدّاد × سعر الكيلومتر (مع نسبة خصم الطلب)، أو الأجرة التقديرية نفسها إذا ما سجّل العدّاد مسافة
+             && ((request.resource.data.fareConfirmationSource == 'gps'
+                    && request.resource.data.actualKm <= resource.data.km * 3 + 5
+                    && meterFareMatches())
+                 || (request.resource.data.fareConfirmationSource == 'estimated_confirmed'
+                    && request.resource.data.actualKm == resource.data.km
+                    && request.resource.data.finalFareNew == resource.data.fareNew)))
           || (changedKeys().hasOnly(['driverLoc', 'tripKm'])
              && resource.data.status in ['accepted', 'ontrip']
              && request.resource.data.driverLoc.lat is number && request.resource.data.driverLoc.lng is number
@@ -192,7 +247,11 @@ service cloud.firestore {
         || resource.data.driverId == request.auth.uid
         || (resource.data.status == 'searching' && isActiveDriver())
       );
-      allow create: if isActiveCustomer() && validNewOrder(request.resource.data);
+      allow create: if isActiveCustomer() && validNewOrder(request.resource.data)
+        && lockFree(customerLock()) && getAfter(customerLock()).data.orderId == id
+        // سجل استخدام الكود لازم يتحدّث لهالطلب بالذات
+        && (request.resource.data.get('promoCode', null) == null
+            || getAfter(promoUse(request.resource.data.promoCode)).data.orderId == id);
       allow update: if signedIn() && (
         (resource.data.customerId == request.auth.uid && (customerMayCancel() || customerMayRate()))
         || driverMayAccept()
@@ -200,6 +259,60 @@ service cloud.firestore {
         || adminMayCancel()
       );
       allow delete: if false;
+
+      // دردشة الرحلة: للراكب والكابتن فقط، والكتابة أثناء الرحلة النشطة
+      match /messages/{msg} {
+        function order() { return get(orderPath(id)).data; }
+        function inTrip() { return order().customerId == request.auth.uid || order().get('driverId', '') == request.auth.uid; }
+        allow get, list: if signedIn() && (isAdmin() || inTrip());
+        allow create: if signedIn() && inTrip()
+          && me().get('disabled', false) == false
+          && order().status in ['accepted', 'ontrip']
+          && request.resource.data.keys().hasOnly(['senderId', 'text', 'createdAt'])
+          && request.resource.data.senderId == request.auth.uid
+          && isStr(request.resource.data.text, 1, 300)
+          && request.resource.data.createdAt == request.time;
+      }
+
+      // هاتف الراكب: ما بيشوفه إلا هو والإدارة والكابتن اللي قبل الرحلة
+      match /private/contact {
+        allow get: if signedIn() && (isAdmin()
+          || get(orderPath(id)).data.customerId == request.auth.uid
+          || get(orderPath(id)).data.get('driverId', '') == request.auth.uid);
+        allow create: if signedIn() && !exists(orderPath(id))
+          && getAfter(orderPath(id)).data.customerId == request.auth.uid
+          && request.resource.data.keys().hasOnly(['phone', 'toName', 'toPhone'])
+          && isStr(request.resource.data.get('toName', ''), 0, 60)
+          && isStr(request.resource.data.get('toPhone', ''), 0, 20)
+          && request.resource.data.phone == me().phone;
+      }
+    }
+
+    /* ---------- أقفال الرحلة النشطة واستخدام أكواد الخصم ---------- */
+    match /customerLocks/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['orderId'])
+        && lockFree(customerLock())
+        && getAfter(orderPath(request.resource.data.orderId)).data.customerId == uid
+        && getAfter(orderPath(request.resource.data.orderId)).data.status == 'searching';
+    }
+    match /driverLocks/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['orderId'])
+        && lockFree(driverLock())
+        && getAfter(orderPath(request.resource.data.orderId)).data.driverId == uid
+        && getAfter(orderPath(request.resource.data.orderId)).data.status == 'accepted';
+    }
+    match /promoUses/{id} {
+      allow get: if signedIn();
+      allow create, update: if signedIn()
+        && request.resource.data.keys().hasOnly(['orderId', 'code'])
+        && id == request.auth.uid + '_' + request.resource.data.code
+        && promoFree(promoUse(request.resource.data.code))
+        && getAfter(orderPath(request.resource.data.orderId)).data.customerId == request.auth.uid
+        && getAfter(orderPath(request.resource.data.orderId)).data.promoCode == request.resource.data.code;
     }
 
     /* ---------- الدفعات (شحن رصيد السائقين) ---------- */
@@ -214,22 +327,27 @@ service cloud.firestore {
       allow get, list: if signedIn() && (isAdmin() || resource.data.driverId == request.auth.uid);
       // دوام الشحن 08:00–24:00 بتوقيت دمشق (UTC+3 ثابت). الحد الأدنى 250 جديدة = 25,000 قديمة.
       // إذا غيّرت الأرقام هون لازم تغيّرها كمان بملف js/config.js (PAYMENT_RULES)
-      allow create: if isActiveDriver()
+      allow create: if isApprovedDriver()
         && request.resource.data.keys().hasAll(['driverId', 'driverCode', 'driverName', 'amountNew', 'method', 'status', 'createdAt'])
-        && request.resource.data.keys().hasOnly(['driverId', 'driverCode', 'driverName', 'driverPhone', 'amountNew', 'ref', 'method', 'status', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['driverId', 'driverCode', 'driverName', 'driverPhone', 'amountNew', 'method', 'status', 'createdAt'])
         && request.resource.data.driverId == request.auth.uid
         && request.resource.data.driverCode == me().get('captainCode', '')
         && request.resource.data.status == 'pending'
-        && request.resource.data.method in ['syriatel', 'whatsapp_cash']
-        && (request.resource.data.method == 'whatsapp_cash' || isStr(request.resource.data.get('ref', ''), 4, 60))
+        && request.resource.data.method == 'whatsapp_cash'
         && request.resource.data.amountNew is int
         && request.resource.data.amountNew >= 250 && request.resource.data.amountNew <= 100000000
         && ((request.time.hours() + 3) % 24) >= 8
         && isStr(request.resource.data.driverName, 1, 60)
         && (!('driverPhone' in request.resource.data) || isStr(request.resource.data.driverPhone, 0, 25))
         && request.resource.data.createdAt == request.time;
-      // الإدارة بتقرّر الطلب مرة وحدة فقط (pending ← approved أو rejected)، فما بيصير اعتماد مكرر ولا تعديل لطلب منتهي
-      allow update: if isAdmin() && resource.data.status == 'pending' && request.resource.data.status in ['approved', 'rejected'];
+      // قرار الشحن مرة واحدة فقط، ولا يسمح بتغيير بيانات الطلب المالية أثناء الموافقة.
+      allow update: if isAdmin() && resource.data.status == 'pending'
+        && request.resource.data.status in ['approved', 'rejected']
+        && changedKeys().hasOnly(['status', 'paymentId', 'decidedAt'])
+        && request.resource.data.decidedAt == request.time
+        && (request.resource.data.status == 'approved'
+            ? (request.resource.data.paymentId is string && request.resource.data.paymentId.size() > 0)
+            : !('paymentId' in request.resource.data));
       allow delete: if false;
     }
 
@@ -257,6 +375,8 @@ service cloud.firestore {
         && request.resource.data.reporterPhone == me().phone
         && request.resource.data.kind in ['emergency', 'complaint']
         && request.resource.data.status == 'open'
+        && request.resource.data.get('customerId', '') == orderOf(request.resource.data.orderId).customerId
+        && request.resource.data.get('driverId', '') == orderOf(request.resource.data.orderId).get('driverId', '')
         && isStr(request.resource.data.orderId, 1, 60)
         && (orderOf(request.resource.data.orderId).customerId == request.auth.uid
             || orderOf(request.resource.data.orderId).get('driverId', '') == request.auth.uid)

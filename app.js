@@ -5,6 +5,7 @@ import { getFirestore, doc, setDoc, getDoc, addDoc, deleteDoc, writeBatch, colle
 
 import { SUPPORT, PAYMENT_RULES, DEFAULT_APP_CONFIG } from './config.js';
 import { auth, db, configured, isAdminEmail } from './src/services/firebase.js';
+import { syncChat, stopChat, openChat, chatButton } from './chat.js';
 import { S, PREF, ACTIVE, STATUS_AR, applyTheme, APP_VERSION } from './src/core/state.js';
 /* ---------- الشحن: كود الكابتن + دوام الشحن ---------- */
 /* الكود بيطلع من معرّف الحساب نفسه (فريد عملياً، وما بيحتاج كتابة مسبقة بالقاعدة) */
@@ -666,6 +667,7 @@ function etaText(o) {
 function onErr(e) { console.error(e); S.err = 'في مشكلة بالاتصال، تأكد من النت وجرّب تاني.'; S.busy = false; render(); }
 
 function stopListeners() {
+  stopChat();
   unsubs.forEach(u => u()); unsubs = [];
   if (openUnsub) { openUnsub(); openUnsub = null; }
   S.orders = []; S.myOrder = null; S.open = []; S.payments = []; S.topups = []; S.payLoaded = S.ordLoaded = false; lastTop = {}; paintKey = ''; prevOpen = new Set(); lastStatus = {};
@@ -889,6 +891,7 @@ function loadPhone(o) {
 }
 
 const actions = {
+  chat: () => openChat(),
   install: async () => {
     if (!deferredInstall) return;
     deferredInstall.prompt();
@@ -1126,8 +1129,8 @@ const parcelBox = o => {
 /* زر الإبلاغ / الطوارئ أثناء الرحلة (للراكب والكابتن) */
 function reportBlock(o) {
   if (!o || !['accepted', 'ontrip'].includes(o.status)) return '';
-  if (!S.reportOpen) return `<button class="btn ghost sos" data-act="rpOpen">⚠ إبلاغ / طوارئ</button>`;
-  return `<div class="reportbox"><h3>إبلاغ سريع</h3>
+  if (!S.reportOpen) return chatButton() + `<button class="btn ghost sos" data-act="rpOpen">⚠ إبلاغ / طوارئ</button>`;
+  return chatButton() + `<div class="reportbox"><h3>إبلاغ سريع</h3>
     <p class="hint">بالحالات الطارئة اتصل فوراً، وبعدها سجّل البلاغ حتى تتابعه الإدارة.</p>
     <div class="row"><a class="btn danger" href="tel:+${SUPPORT.whatsapp}">اتصل بالدعم</a>
       <a class="btn ghost" href="${waLink('بلاغ من تطبيق على يمين')}" target="_blank" rel="noopener">واتساب</a></div>
@@ -1914,6 +1917,8 @@ function render() {
   const bell = $('#bell');
   bell.hidden = !('Notification' in window) || Notification.permission !== 'default';
   if (!bell.innerHTML) bell.innerHTML = svg('bell');
+
+  syncChat(S.myOrder, S.user, S.profile.role, render, m => { toast(m); navigator.vibrate?.(60); });
 
   const sel = selecting(), cp = $('#cpin');
   cp.hidden = !sel; cp.dataset.stage = S.pickup ? 'dest' : 'pickup';
